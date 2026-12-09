@@ -1163,7 +1163,7 @@ def _source_audit_release_errors(source_audit: list[dict[str, Any]], judgement: 
             errors.append(FieldError(
                 f"source_audit[{index}].status",
                 "release cannot proceed while an explicit source requirement is omitted from ProductSpec; "
-                "ask product to revise ProductSpec or escalate to user"))
+                "ask the requirement owner to revise ProductSpec or escalate to user"))
     judged_audit = (judgement.payload or {}).get("source_audit") or []
     if not errors and any(isinstance(row, dict) and row.get("status") == "omitted" for row in judged_audit):
         errors.append(FieldError(
