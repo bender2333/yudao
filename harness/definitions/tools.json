@@ -1345,6 +1345,25 @@
                   "null"
                 ],
                 "description": "Why the result differs from the result the independent judgement recorded for this criterion; required when the two differ"
+              },
+              "surface": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "external_entry",
+                  "internal_api",
+                  null
+                ],
+                "description": "Verification surface for executable checks: external_entry (CLI/HTTP/public entrypoint) or internal_api"
+              },
+              "discriminates": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Concrete single-point violation that the check distinguishes and fails on"
               }
             },
             "required": [
@@ -1355,14 +1374,65 @@
             "additionalProperties": false
           }
         },
+        "source_audit": {
+          "type": "array",
+          "description": "Independent audit mapping explicit requirements from user intent, starting files, and answered decisions to ProductSpec criteria; any omitted entry blocks release",
+          "items": {
+            "type": "object",
+            "properties": {
+              "source_ref": {
+                "type": "string",
+                "description": "Location in user intent, starting file, or answered decision"
+              },
+              "requirement": {
+                "type": "string",
+                "description": "Explicit requirement stated by the source"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "covered",
+                  "excluded_by_decision",
+                  "omitted"
+                ]
+              },
+              "criteria": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "AC<position> ids covering this requirement (required when status is covered; empty when omitted)"
+              },
+              "decision_ref": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Answered decision reference when status is excluded_by_decision"
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "source_ref",
+              "requirement",
+              "status"
+            ],
+            "additionalProperties": false
+          }
+        },
         "basis_delivery_spec_hash": {
           "type": [
             "string",
             "null"
           ],
           "description": "Content hash of the DeliverySpec this review is based on. The host rejects the submission if this value does not equal the current effective DeliverySpec content_hash."
-         }
-       },
+        }
+      },
        "additionalProperties": false,
        "required": [
         "basis_delivery_spec_hash",
@@ -1551,12 +1621,82 @@
                   "string",
                   "null"
                 ]
+              },
+              "surface": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "external_entry",
+                  "internal_api",
+                  null
+                ],
+                "description": "Verification surface for executable checks: external_entry (CLI/HTTP/public entrypoint) or internal_api"
+              },
+              "discriminates": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Concrete single-point violation that the check distinguishes and fails on"
               }
             },
             "required": [
               "criterion",
               "method",
               "result"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "source_audit": {
+          "type": "array",
+          "description": "Independent audit mapping explicit requirements from user intent, starting files, and answered decisions to ProductSpec criteria; any omitted entry blocks release",
+          "items": {
+            "type": "object",
+            "properties": {
+              "source_ref": {
+                "type": "string",
+                "description": "Location in user intent, starting file, or answered decision"
+              },
+              "requirement": {
+                "type": "string",
+                "description": "Explicit requirement stated by the source"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "covered",
+                  "excluded_by_decision",
+                  "omitted"
+                ]
+              },
+              "criteria": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "AC<position> ids covering this requirement (required when status is covered; empty when omitted)"
+              },
+              "decision_ref": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Answered decision reference when status is excluded_by_decision"
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "source_ref",
+              "requirement",
+              "status"
             ],
             "additionalProperties": false
           }

@@ -141,6 +141,51 @@ def visible_history(
     result.extend(deepcopy(record["item"]) for record in records[index:])
     return result
 
+_CLEARED_TOOL_MIN_CHARS = 200
+
+
+def clear_old_tool_results(
+    items: list[dict[str, Any]],
+    *,
+    keep_tokens: int,
+    clear_min_tokens: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Zero-cost deterministic clearing of older large tool outputs beyond keep_tokens.
+
+    Returns (cleared_items, saved_tokens). Original items are never mutated.
+    """
+    if keep_tokens < 0 or clear_min_tokens <= 0 or not items:
+        return items, 0
+    recent_tool_tokens = 0
+    replacements: dict[int, str] = {}
+    saved_tokens = 0
+    for index in range(len(items) - 1, -1, -1):
+        item = items[index]
+        if not isinstance(item, dict) or item.get("type") != "function_call_output":
+            continue
+        output = item.get("output")
+        if not isinstance(output, str):
+            continue
+        tokens = estimate_tokens(output)
+        if recent_tool_tokens + tokens <= keep_tokens:
+            recent_tool_tokens += tokens
+            continue
+        recent_tool_tokens = keep_tokens + 1
+        if len(output) <= _CLEARED_TOOL_MIN_CHARS:
+            continue
+        placeholder = f"[cleared older tool output; original length {len(output)} chars; re-read if needed]"
+        delta = tokens - estimate_tokens(placeholder)
+        if delta > 0:
+            replacements[index] = placeholder
+            saved_tokens += delta
+    if saved_tokens < clear_min_tokens:
+        return items, 0
+    cleared = [
+        {**item, "output": replacements[index]} if index in replacements else item
+        for index, item in enumerate(items)
+    ]
+    return cleared, saved_tokens
+
 
 def plan_compaction(
     records: list[dict[str, Any]],
@@ -152,6 +197,9 @@ def plan_compaction(
     *,
     previous_usage_tokens: int | None = None,
     work_limit_tokens: int | None = None,
+    history_keep_tokens: int | None = None,
+    tool_result_keep_tokens: int | None = None,
+    tool_result_clear_min_tokens: int = 0,
 ) -> CompactionPlan | None:
     """Plan exactly one bounded summary call; the engine drives subsequent calls."""
     if not isinstance(context_window, int) or isinstance(context_window, bool) or context_window < 1:
@@ -166,6 +214,9 @@ def plan_compaction(
     if work_limit_tokens is not None and (
             not isinstance(work_limit_tokens, int) or isinstance(work_limit_tokens, bool) or work_limit_tokens < 1):
         raise CompactionError("work_limit_tokens must be a positive integer")
+    if history_keep_tokens is not None and (
+            not isinstance(history_keep_tokens, int) or isinstance(history_keep_tokens, bool) or history_keep_tokens < 1):
+        raise CompactionError("history_keep_tokens must be a positive integer")
     texts, boundaries = _validate_records(records)
     start, offset = _cursor(records, texts, boundaries, checkpoint)
     # One reserve rule for the whole run: history is compacted once the input would eat
@@ -190,6 +241,15 @@ def plan_compaction(
     unfinished = checkpoint is not None and not checkpoint.boundary
     if not unfinished and used <= threshold:
         return None
+    if (not unfinished and tool_result_keep_tokens is not None
+            and tool_result_clear_min_tokens > 0):
+        cleared_active, saved = clear_old_tool_results(
+            active, keep_tokens=tool_result_keep_tokens, clear_min_tokens=tool_result_clear_min_tokens,
+        )
+        if saved > 0:
+            cleared_before = request_input_tokens([*pinned_input, *cleared_active], tools, output_limit)
+            if cleared_before <= threshold:
+                return None
     if start >= len(records):
         raise CompactionError("History is already summarized and still does not fit the model window")
 
@@ -201,7 +261,8 @@ def plan_compaction(
     )
     if summary_limit < 32:
         raise CompactionError("Pinned context leaves insufficient room for a useful history summary")
-    end = _choose_prefix_end(records, texts, boundaries, start, context_window, threshold - pinned_tokens - summary_limit)
+    end = _choose_prefix_end(records, texts, boundaries, start, threshold, threshold - pinned_tokens - summary_limit,
+                             history_keep_tokens=history_keep_tokens)
     previous_summary = None if checkpoint is None else checkpoint.summary
     parts: list[dict[str, Any]] = []
     material_budget = threshold
@@ -424,9 +485,12 @@ def _validate_records(records: list[dict[str, Any]]) -> tuple[list[str], set[int
 
 def _choose_prefix_end(
     records: list[dict[str, Any]], texts: list[str], boundaries: set[int], start: int,
-    context_window: int, available_tokens: int,
+    threshold: int, available_tokens: int, *, history_keep_tokens: int | None = None,
 ) -> int:
-    keep_budget = min(context_window // 5, max(0, available_tokens))
+    # 按有效压缩阈值（而非整个模型窗口）与 history_keep_tokens 计算保留预算，
+    # 避免大窗口 + 低工作上限时每次只压一步导致每步反复压缩。
+    keep_cap = threshold // 5 if history_keep_tokens is None else min(threshold // 5, history_keep_tokens)
+    keep_budget = min(keep_cap, max(0, available_tokens))
     ordered = sorted(boundaries)
     keep_start = len(records)
     for index in range(len(ordered) - 2, -1, -1):
