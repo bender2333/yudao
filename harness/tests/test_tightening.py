@@ -224,10 +224,12 @@ def test_a_release_waits_for_the_product_input_inside_the_commit(tmp_path):
     projection, receipt = _delivery_ready(system.project(run_id))
     events = tuple(system.store.list_events(run_id))
     assert pending_product_input(projection, list(events))
+    baseline = CheckReceipt(name="smoke", department="quality", exit_code=1, summary="baseline failed",
+                            snapshot_hash=TREE, activation_id=receipt.activation_id, baseline=True)
     tightened = WATCHED_OUTPUTS.submission(_structured(
         projection, "quality",
         review("release", "verified", checks=["smoke"], basis_delivery_spec_hash=DELIVERY),
-        facts=_facts(receipt),
+        facts=_facts(receipt, baseline),
         events=(*events, _judgement_event(spec_hash=projection.product_spec.content_hash)), commit=True))
     assert tightened.wait and not tightened.accepted
 
@@ -241,10 +243,12 @@ def test_a_release_waits_for_the_input_the_definitions_in_force_give(tmp_path):
     system, run_id = _accepted(tmp_path)
     projection, receipt = _delivery_ready(system.project(run_id))
     events = tuple(system.store.list_events(run_id))
+    baseline = CheckReceipt(name="smoke", department="quality", exit_code=1, summary="baseline failed",
+                            snapshot_hash=TREE, activation_id=receipt.activation_id, baseline=True)
     tightened = WATCHED_OUTPUTS.submission(_structured(
         projection, "quality",
         review("release", "verified", checks=["smoke"], basis_delivery_spec_hash=DELIVERY),
-        facts=_facts(receipt),
+        facts=_facts(receipt, baseline),
         events=(*events, _judgement_event(spec_hash=projection.product_spec.content_hash)),
         commit=True, definitions=definitions))
     assert tightened.wait and not tightened.accepted

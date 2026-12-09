@@ -101,6 +101,7 @@ def http_script(body: dict[str, Any]) -> dict[str, list[list[tuple[str, dict[str
              ("submit_independent_judgement",
               _submission(judgement(checks=["smoke"], basis_delivery_spec_hash=delivery_hash)))],
             [("run_check", {"name": "smoke", "command": CHECK_COMMAND}),
+             ("run_baseline_check", {"name": "smoke"}),
              ("submit_review", _submission(review("release", "checks passed on the current snapshot",
                                                   basis_delivery_spec_hash=delivery_hash)))],
         ],
