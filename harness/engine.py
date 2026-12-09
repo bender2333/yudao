@@ -1541,13 +1541,19 @@ def trial_case_end(args: dict[str, Any], *, projection: RunProjection, departmen
                             EventType.TRIAL_CASE_CONCLUDED, payload)
 
 
+_CONNECTION_RETRY_MIN_DELAY_SEC = 20.0
+_CONNECTION_RETRY_FLOOR_THRESHOLD_SEC = 30.0
+
+
 def _retry_delay(error: ProviderError, attempt: int, limits: StepLimits) -> float:
     retry_after = _retry_after_seconds(error)
     if retry_after is not None:
         return retry_after
-    return min(limits.retry_initial_delay_sec * (2 ** (attempt - 1)), limits.retry_max_delay_sec)
-
-
+    base = limits.retry_initial_delay_sec
+    error_type = (error.diagnostics or {}).get("error_type")
+    if error_type == "connection" and limits.retry_max_delay_sec >= _CONNECTION_RETRY_FLOOR_THRESHOLD_SEC:
+        base = max(base, _CONNECTION_RETRY_MIN_DELAY_SEC)
+    return min(base * (2 ** (attempt - 1)), limits.retry_max_delay_sec)
 def _retry_after_seconds(error: ProviderError) -> float | None:
     value = (error.diagnostics or {}).get("retry_after_sec")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
