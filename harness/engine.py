@@ -565,8 +565,10 @@ class StepDriver:
                 continue
             try:
                 # 截断流产生的无效参数不得进入有效历史，否则下次回放即被上游拒绝；
-                # 工具循环仍用原始输出，保证具体参数错误回传模型且不启动工具。
+                # 单步内完全重复或超上限的退化工具调用在落库与执行前去重截断，防止事件库与查询通道被单次复读响应拖死。
                 # 整理请求的回应带未声明的工具调用时原样记录：丢掉了哪些工具调用要能从事件里查到（工单 #1155）
+                if not summary_with_tool_calls and request.purpose != "compaction":
+                    response = _bound_tool_calls(response)
                 self._recorder.response(request, response if summary_with_tool_calls
                                         else _sanitized_response(response))
             except Exception as exc:
@@ -1642,6 +1644,33 @@ def _sanitized_response(response: ModelResponse) -> ModelResponse:
                 and not _valid_tool_arguments(item.get("arguments")):
             item = {**item, "arguments": "{}"}
             changed = True
+        cleaned.append(item)
+    if not changed:
+        return response
+    return response.model_copy(update={"output": cleaned})
+
+
+MAX_TOOL_CALLS_PER_STEP = 32
+
+
+def _bound_tool_calls(response: ModelResponse, *, max_calls: int = MAX_TOOL_CALLS_PER_STEP) -> ModelResponse:
+    # 防止单次模型响应陷入复读（例如单步吐出数千个完全相同的 update_plan）灌爆事件库并锁死查询接口：
+    # 1. 同一步内完全相同的 (name, arguments) 工具调用只保留第一次；
+    # 2. 同一步内不同工具调用总数上限为 max_calls。
+    cleaned: list[dict[str, Any]] = []
+    seen_calls: set[tuple[str, str]] = set()
+    kept_calls = 0
+    changed = False
+    for item in response.output:
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            cleaned.append(item)
+            continue
+        key = (str(item.get("name") or ""), str(item.get("arguments") or ""))
+        if key in seen_calls or kept_calls >= max_calls:
+            changed = True
+            continue
+        seen_calls.add(key)
+        kept_calls += 1
         cleaned.append(item)
     if not changed:
         return response
