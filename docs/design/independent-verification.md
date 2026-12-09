@@ -148,6 +148,20 @@ sequenceDiagram
 
 该机制衡量检验对新功能的区分能力，不衡量检验集合是否充分；变异测试仍属于工程的工序补充。基线环境损坏可能产生假失败，可用项目登记的检查命令先在基线副本中运行探针。是否把缺少基线回执改为拒绝放行，仍待决定；描述“保持不变”的回归防护条件目前按新功能检验处理，是否应在基线也通过仍待决定。
 
+### 7.3 来源覆盖对照与断言区分力（应用层收紧检查）
+
+检验覆盖比例以当前 `ProductSpec` 的验收条件为分母，基线有效性只验证空基线失败与交付通过，两者均无法单独拦截「产品合同遗漏用户原文显式要求」与「断言绕过外部入口或过于宽松」两类误放行（工单 #1841）。在不改动内核通用条件与总图的前提下，在成果驱动收紧检查（`harness/tightening.py`）增加两项结构化核对：
+
+1. **独立来源覆盖对照（`source_audit`）**：
+   - 质检在 `submit_independent_judgement`（先判断后看解释阶段）与 `submit_review` 中提交 `source_audit` 清单，逐条对照用户意图原文、起始材料与已回答的用户决定中的显式要求，标明 `source_ref`、`requirement` 与处置状态 `status`：
+     - `covered`：已进入当前合同，必须列出对应的 `AC<序号>`（`criteria` 非空且均存在于当前 `ProductSpec`）；
+     - `excluded_by_decision`：已由用户决定明确排除，必须填写 `decision_ref`；
+     - `omitted`：用户原文或起始材料明确要求、但当前 `ProductSpec` 未覆盖（`criteria` 必须为空）。
+   - **放行阻断**：提交 `submit_review(verdict="release")` 时，若本条结论的 `source_audit` 或所引用的独立判断的 `source_audit` 中存在任意 `omitted` 条目，收紧检查直接拒绝放行。质检必须通过 `ask` 要求产品修订 `ProductSpec`（新合同生效后重新走交付与独立判断）或升级由用户决定，不得在漏项未解时放行。
+2. **断言入口与区分力声明（`surface` 与 `discriminates`）**：
+   - `criteria[]` 条目支持声明 `surface`（`external_entry` 表示经 CLI/HTTP/公开入口端到端验证，`internal_api` 表示仅测内部函数/配置）与 `discriminates`（一句话写明该检查能区分并杀死哪类单点违规实现）。
+   - 收紧检查对 `surface` 与 `discriminates` 做封闭值域与非空类型校验，随逐条结论记入事件日志供复盘与对照审计。
+
 ## 8. 边界的一致
 
 试用会话的浏览器使用与网络取回相同的拒绝规则：拒绝 Yudao 服务自己的地址。可见范围的参数要成立，验证者就不能经另一条通道读到其他职能的内容；自举时被开发的代码与实例在同一张网里，这一条更重要。

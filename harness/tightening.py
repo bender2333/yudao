@@ -433,6 +433,13 @@ class WatchedOutputsTightening:
         # 改判的条数随放行记录写进事实，以后算解释翻转率时从这里取
         if not errors and judgement is not None:
             errors.extend(_judgement_change_errors(criteria, judgement))
+        source_audit, source_audit_errors = _qa_source_audit(proposal)
+        if not errors:
+            errors.extend(source_audit_errors)
+        if not errors and source_audit:
+            errors.extend(_source_audit_criteria_errors(source_audit, projection))
+        if not errors and judgement is not None:
+            errors.extend(_source_audit_release_errors(source_audit, judgement, verdict))
         defects, defect_errors = _qa_defects(proposal)
         errors.extend(defect_errors)
         if errors:
@@ -450,7 +457,7 @@ class WatchedOutputsTightening:
         # 这里只读事实，不补运行
         baseline = baseline_records(facts.checks, sorted({name for row in criteria
                                                           for name in row["checks"]}))
-        return Tightened(content={
+        review_content: dict[str, Any] = {
             "product_spec_hash": spec_hash,
             "effective_contract_hash": contract_hash,
             "delivery_spec_hash": delivery_hash,
@@ -473,7 +480,10 @@ class WatchedOutputsTightening:
             "baseline_checks": baseline_open_records(criteria, baseline),
             # 逐条结论引用的检查回执身份：那次 run_check 的输出工件引用（说明工件的引用由接纳时补在它前面）
             "evidence_refs": _check_evidence_refs(criteria, request.events),
-        }, ends_run=verdict == "release")
+        }
+        if source_audit:
+            review_content["source_audit"] = source_audit
+        return Tightened(content=review_content, ends_run=verdict == "release")
 
     def _independent_judgement(self, request: TightenRequest) -> Tightened:
         # 独立判断的提交（验证的独立性 docs/design/independent-verification.md「先判断后看解释」，工单 #358）：核验角色在只看事实的上下文里
@@ -497,26 +507,33 @@ class WatchedOutputsTightening:
             return Tightened(errors=(FieldError("delivery_spec", "this work has no delivery to review"),))
         criteria, criteria_errors = _qa_criteria(proposal)
         errors: list[FieldError] = list(criteria_errors)
+        source_audit, source_audit_errors = _qa_source_audit(proposal)
+        errors.extend(source_audit_errors)
         if not errors:
             outcome = self._conditions("independent_judgement", request)
             errors.extend(outcome.errors)
         if not errors:
             # 逐条结论必须覆盖当前 ProductSpec 的全部验收条件，引用的检查名是本次激活的核验回执
             errors.extend(_criteria_coverage_errors(criteria, projection, outcome.receipts, department))
+            if source_audit:
+                errors.extend(_source_audit_criteria_errors(source_audit, projection))
         if errors:
             return Tightened(errors=tuple(errors))
         # 一份交付一份判断：这份交付已经有独立判断时重复提交被拒绝（门以第一次为准）
         if _judgement_exists(request.events, delivery_hash):
             return Tightened(errors=(FieldError(
                 "kind", "an independent judgement for the current delivery is already committed"),))
-        return Tightened(content={
+        judgement_content: dict[str, Any] = {
             "product_spec_hash": spec_hash,
             "delivery_spec_hash": delivery_hash,
             "checks": list(proposal.get("checks") or []),
             "criteria_count": len(criteria),
             # 判断没有「改判理由」（#1190 的字段只属于结论）：这一项不进判断事件
             "criteria": [{key: value for key, value in row.items() if key != "change_reason"} for row in criteria],
-        })
+        }
+        if source_audit:
+            judgement_content["source_audit"] = source_audit
+        return Tightened(content=judgement_content)
 
     def _structure(self, request: TightenRequest) -> Tightened:
         # 现有结构说明（docs/design/existing-project-onboarding.md docs/design/existing-project-onboarding.md「工程：现有结构说明」）：构建与测试的每一项都要有本次
@@ -700,6 +717,7 @@ def _schema_errors(kind: str, proposal: dict[str, Any]) -> list[FieldError]:
         errors.extend(_qa_defects_errors(proposal))
         errors.extend(_qa_check_name_errors(proposal))
         errors.extend(_qa_criteria_errors(proposal))
+        errors.extend(_qa_source_audit(proposal)[1])
         defects = [] if "defects" not in proposal else proposal.get("defects")
         if verdict == "release" and isinstance(defects, list) and defects:
             errors.append(FieldError("defects", "release requires an empty defect list"))
@@ -713,7 +731,7 @@ def _schema_errors(kind: str, proposal: dict[str, Any]) -> list[FieldError]:
     if kind == "independent_judgement":
         # 独立判断的形状（验证的独立性 docs/design/independent-verification.md「先判断后看解释」，工单 #358）：逐条结论（复用 #151 的核对）
         # 加本次激活的检查名清单；没有结论与缺陷——判断先于解释，这一步不下结论
-        return _qa_criteria_errors(proposal) + _qa_check_name_errors(proposal)
+        return _qa_criteria_errors(proposal) + _qa_check_name_errors(proposal) + _qa_source_audit(proposal)[1]
     return [FieldError("kind", "unknown kind")]
 
 
@@ -975,8 +993,13 @@ def _qa_defects(proposal: dict[str, Any]) -> tuple[list[dict[str, str]], list[Fi
 _CRITERION_ID = re.compile(r"^AC[1-9][0-9]*$")
 # 逐条结论一项的字段（独立性 docs/design/independent-verification.md「口径」、浏览器 docs/design/browser-and-computer-use.md「QAReview 的逐条结论与放行」）：封闭，多写的字段报错。
 # change_reason 是改判理由（docs/design/independent-verification.md「先判断后看解释」，工单 #1190）：结论与独立判断不一致的条目必须写明
-_QA_CRITERION_FIELDS = frozenset({"criterion", "method", "result", "checks", "trial_cases", "note", "change_reason"})
-
+_QA_CRITERION_FIELDS = frozenset({
+    "criterion", "method", "result", "checks", "trial_cases", "note", "change_reason",
+    "surface", "discriminates",
+})
+_QA_SURFACES = ("external_entry", "internal_api")
+_SOURCE_AUDIT_FIELDS = frozenset({"source_ref", "requirement", "status", "criteria", "decision_ref", "note"})
+_SOURCE_AUDIT_STATUSES = ("covered", "excluded_by_decision", "omitted")
 
 def _qa_criteria_errors(proposal: dict[str, Any]) -> list[FieldError]:
     return _qa_criteria(proposal)[1]
@@ -1029,12 +1052,125 @@ def _qa_criteria(proposal: dict[str, Any]) -> tuple[list[dict[str, Any]], list[F
         if change_reason is not None and not isinstance(change_reason, str):
             errors.append(FieldError(f"criteria[{index}].change_reason",
                                      "change_reason must be a string: the reason the result differs from the independent judgement"))
+        surface = item.get("surface")
+        if surface is not None and (not isinstance(surface, str) or surface not in _QA_SURFACES):
+            errors.append(FieldError(f"criteria[{index}].surface",
+                                     "surface must be one of " + ", ".join(_QA_SURFACES)))
+        discriminates = item.get("discriminates")
+        if discriminates is not None and (not isinstance(discriminates, str) or not discriminates.strip()):
+            errors.append(FieldError(f"criteria[{index}].discriminates",
+                                     "discriminates must be a non-empty string"))
         if method in QA_METHODS and result in QA_RESULTS:
-            rows.append({"criterion": criterion.strip(), "method": method, "result": result,
-                         "checks": checks, "trial_cases": [item.strip() for item in trial_cases],
-                         "note": (note or "").strip(),
-                         "change_reason": (change_reason or "").strip()})
+            row: dict[str, Any] = {
+                "criterion": criterion.strip(), "method": method, "result": result,
+                "checks": checks, "trial_cases": [item.strip() for item in trial_cases],
+                "note": (note or "").strip(),
+                "change_reason": (change_reason or "").strip(),
+            }
+            if isinstance(surface, str) and surface in _QA_SURFACES:
+                row["surface"] = surface
+            if isinstance(discriminates, str) and discriminates.strip():
+                row["discriminates"] = discriminates.strip()
+            rows.append(row)
     return rows, errors
+
+
+def _qa_source_audit(proposal: dict[str, Any]) -> tuple[list[dict[str, Any]], list[FieldError]]:
+    """独立来源覆盖对照（docs/design/independent-verification.md §7.3，工单 #1841）。"""
+    if "source_audit" not in proposal or proposal.get("source_audit") is None:
+        return [], []
+    raw = proposal.get("source_audit")
+    if not isinstance(raw, list):
+        return [], [FieldError("source_audit", "source_audit must be a list of source requirement audit entries")]
+    rows: list[dict[str, Any]] = []
+    errors: list[FieldError] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            errors.append(FieldError(f"source_audit[{index}]", "a source_audit entry must be an object"))
+            continue
+        errors.extend(FieldError(f"source_audit[{index}].{key}", "unknown field")
+                      for key in sorted(set(item) - _SOURCE_AUDIT_FIELDS))
+        source_ref = item.get("source_ref")
+        if not isinstance(source_ref, str) or not source_ref.strip():
+            errors.append(FieldError(f"source_audit[{index}].source_ref", "source_ref must be a non-empty string"))
+        requirement = item.get("requirement")
+        if not isinstance(requirement, str) or not requirement.strip():
+            errors.append(FieldError(f"source_audit[{index}].requirement", "requirement must be a non-empty string"))
+        status = item.get("status")
+        if status not in _SOURCE_AUDIT_STATUSES:
+            errors.append(FieldError(f"source_audit[{index}].status",
+                                     "status must be one of " + ", ".join(_SOURCE_AUDIT_STATUSES)))
+        criteria_raw = item.get("criteria", [])
+        ac_ids: list[str] = []
+        if not isinstance(criteria_raw, list):
+            errors.append(FieldError(f"source_audit[{index}].criteria", "criteria must be a list of AC<position> ids"))
+        else:
+            for pos, ac in enumerate(criteria_raw):
+                if not isinstance(ac, str) or not _CRITERION_ID.match(ac.strip()):
+                    errors.append(FieldError(f"source_audit[{index}].criteria[{pos}]",
+                                             "criterion must be AC<position>"))
+                else:
+                    ac_ids.append(ac.strip())
+        decision_ref = item.get("decision_ref")
+        if decision_ref is not None and not isinstance(decision_ref, str):
+            errors.append(FieldError(f"source_audit[{index}].decision_ref", "decision_ref must be a string"))
+        note = item.get("note")
+        if note is not None and not isinstance(note, str):
+            errors.append(FieldError(f"source_audit[{index}].note", "note must be a string"))
+        if status == "covered" and not ac_ids:
+            errors.append(FieldError(f"source_audit[{index}].criteria",
+                                     "covered source_audit entry must list at least one AC<position>"))
+        if status == "excluded_by_decision" and (not isinstance(decision_ref, str) or not decision_ref.strip()):
+            errors.append(FieldError(f"source_audit[{index}].decision_ref",
+                                     "excluded_by_decision source_audit entry must cite decision_ref"))
+        if status == "omitted" and ac_ids:
+            errors.append(FieldError(f"source_audit[{index}].criteria",
+                                     "omitted source_audit entry must not list AC ids"))
+        if isinstance(source_ref, str) and source_ref.strip() and isinstance(requirement, str) and requirement.strip() and status in _SOURCE_AUDIT_STATUSES:
+            entry: dict[str, Any] = {
+                "source_ref": source_ref.strip(),
+                "requirement": requirement.strip(),
+                "status": status,
+                "criteria": ac_ids,
+            }
+            if isinstance(decision_ref, str) and decision_ref.strip():
+                entry["decision_ref"] = decision_ref.strip()
+            if isinstance(note, str) and note.strip():
+                entry["note"] = note.strip()
+            rows.append(entry)
+    return rows, errors
+
+
+def _source_audit_criteria_errors(source_audit: list[dict[str, Any]], projection: RunProjection) -> list[FieldError]:
+    spec = projection.product_spec
+    valid = {f"AC{pos}" for pos in range(1, len(spec.acceptance_criteria) + 1)} if spec is not None else set()
+    errors: list[FieldError] = []
+    for index, row in enumerate(source_audit):
+        unknown = [ac for ac in row["criteria"] if ac not in valid]
+        if unknown:
+            errors.append(FieldError(f"source_audit[{index}].criteria",
+                                     "source_audit references acceptance criteria the current ProductSpec does not have: "
+                                     + ", ".join(unknown)))
+    return errors
+
+
+def _source_audit_release_errors(source_audit: list[dict[str, Any]], judgement: Event, verdict: str) -> list[FieldError]:
+    if verdict != "release":
+        return []
+    errors: list[FieldError] = []
+    for index, row in enumerate(source_audit):
+        if row["status"] == "omitted":
+            errors.append(FieldError(
+                f"source_audit[{index}].status",
+                "release cannot proceed while an explicit source requirement is omitted from ProductSpec; "
+                "ask the requirement owner to revise ProductSpec or escalate to user"))
+    judged_audit = (judgement.payload or {}).get("source_audit") or []
+    if not errors and any(isinstance(row, dict) and row.get("status") == "omitted" for row in judged_audit):
+        errors.append(FieldError(
+            "source_audit",
+            "independent judgement recorded omitted source requirements against this ProductSpec; "
+            "release is blocked until ProductSpec is revised and re-verified"))
+    return errors
 
 
 def _verifying_department(department: str | None) -> str:
