@@ -142,7 +142,9 @@ def test_removing_the_referenced_version_check_accepts_a_review_of_a_superseded_
     projection = _projection("quality", product_spec=_spec(), effective_contract=_contract(),
                              delivery_spec=_delivery(product_spec_hash=OTHER_SPEC_HASH),
                              last_activations={"quality": "act_q"})
-    facts = _facts(_receipt("quality", activation="act_q", delivery_hash=DELIVERY_HASH))
+    baseline = CheckReceipt(name="smoke", department="quality", exit_code=1, summary="baseline failed",
+                            snapshot_hash=TREE, activation_id="act_q", baseline=True)
+    facts = _facts(_receipt("quality", activation="act_q", delivery_hash=DELIVERY_HASH), baseline)
     proposal = review("release", "the delivery passes", checks=["smoke"], basis_delivery_spec_hash=DELIVERY_HASH)
     assert not evaluate_proposal(adjudication_view(projection),department="quality", facts=facts, proposal=proposal, tightening=WATCHED_OUTPUTS).accepted
     monkeypatch.setattr(tools, "DEFINITIONS", _definitions(tmp_path, _without("qa_review", "referenced_current")))

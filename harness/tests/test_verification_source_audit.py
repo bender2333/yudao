@@ -59,6 +59,7 @@ def _setup_review_request(
     source_audit: list[dict[str, object]] | None = None,
     judged_source_audit: list[dict[str, object]] | None = None,
     criteria: list[dict[str, object]] | None = None,
+    include_baseline: bool = True,
 ) -> TightenRequest:
     system = LoopSystem.for_testing(tmp_path, FakeAdapter([product_spec()]))
     run_id = system.create_run("sort items with pinned-first order and write README")
@@ -93,7 +94,14 @@ def _setup_review_request(
         delivery_spec=delivery,
         last_activations={"quality": "act_q"},
     )
-    facts = TreeFacts(digest=TREE, files=("src/cli.py",), hashes=("h",), checks=(receipt,))
+    checks_tuple: tuple[CheckReceipt, ...] = (receipt,)
+    if include_baseline:
+        baseline_receipt = CheckReceipt(
+            name="smoke", department="quality", exit_code=1, summary="failed on baseline",
+            snapshot_hash=TREE, activation_id="act_q", baseline=True,
+        )
+        checks_tuple = (receipt, baseline_receipt)
+    facts = TreeFacts(digest=TREE, files=("src/cli.py",), hashes=("h",), checks=checks_tuple)
     default_criteria = [{
         "criterion": "AC1", "method": "check", "result": "passed",
         "checks": ["smoke"], "trial_cases": [], "note": "",
@@ -186,3 +194,11 @@ def test_source_audit_schema_rejects_invalid_status_unknown_ac_and_bad_surface(t
     )
     res3 = WATCHED_OUTPUTS.submission(missing_decision)
     assert any("decision_ref" in err.field for err in res3.errors)
+
+
+def test_missing_baseline_receipt_blocks_release(tmp_path):
+    """缺基线回执阻断放行：method=check 且 result=passed 但未运行 run_baseline_check 时拒绝 release。"""
+    req = _setup_review_request(tmp_path, verdict="release", include_baseline=False)
+    res = WATCHED_OUTPUTS.submission(req)
+    assert res.errors
+    assert any("run_baseline_check" in err.message for err in res.errors)

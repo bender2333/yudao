@@ -189,6 +189,11 @@ class FakeAdapter:
         for name, spec in item.checks.items():
             tool_call("run_check", _fake_check_payload(name, spec))
         proposal = None if item.proposal is None else dict(item.proposal)
+        if proposal and proposal.get("kind") == "qa_review" and proposal.get("verdict") == "release":
+            offered = {tool.get("name") for tool in (call.tools or []) if isinstance(tool, dict)}
+            if "run_baseline_check" in offered:
+                for name in item.checks:
+                    tool_call("run_baseline_check", {"name": name})
         if proposal:
             proposal.pop("_writes", None)
             proposal.pop("_checks", None)

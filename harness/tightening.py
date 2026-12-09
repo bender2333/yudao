@@ -440,6 +440,13 @@ class WatchedOutputsTightening:
             errors.extend(_source_audit_criteria_errors(source_audit, projection))
         if not errors and judgement is not None:
             errors.extend(_source_audit_release_errors(source_audit, judgement, verdict))
+        # 检验的有效性（docs/design/independent-verification.md「检验的有效性」，工单 #1181 / #1841）：
+        # 本次激活的基线回执按检查名归并；命令检查标 passed 且提交 release 时，缺少基线回执直接阻断放行，
+        # 基线通过（回归防护）或无法运行（124/130）照旧放行并写进放行记录。
+        baseline = baseline_records(facts.checks, sorted({name for row in criteria
+                                                          for name in row["checks"]}))
+        if not errors:
+            errors.extend(_missing_baseline_release_errors(criteria, baseline, verdict))
         defects, defect_errors = _qa_defects(proposal)
         errors.extend(defect_errors)
         if errors:
@@ -452,11 +459,6 @@ class WatchedOutputsTightening:
             return Tightened(wait=True, reason=PENDING_INPUT_RELEASE)
         # 只有放行结束事项（工单 #556）：缺陷记录让工程开始一轮返工，返工的结论由下一个谁工作决定
         changed = changed_criteria((judgement.payload or {}).get("criteria") or [], criteria)
-        # 检验的有效性（docs/design/independent-verification.md「检验的有效性」，工单 #1181）：本次激活的基线回执按检查名归并，命令检查的覆盖
-        # 要求同名基线在基线副本上失败。基线回执先于这次提交写进工作区事实（主机执行先写回执），
-        # 这里只读事实，不补运行
-        baseline = baseline_records(facts.checks, sorted({name for row in criteria
-                                                          for name in row["checks"]}))
         review_content: dict[str, Any] = {
             "product_spec_hash": spec_hash,
             "effective_contract_hash": contract_hash,
@@ -1170,6 +1172,26 @@ def _source_audit_release_errors(source_audit: list[dict[str, Any]], judgement: 
             "source_audit",
             "independent judgement recorded omitted source requirements against this ProductSpec; "
             "release is blocked until ProductSpec is revised and re-verified"))
+    return errors
+
+
+def _missing_baseline_release_errors(
+    criteria: list[dict[str, Any]], baseline: Mapping[str, Any], verdict: str,
+) -> list[FieldError]:
+    if verdict != "release":
+        return []
+    records = baseline.get("records") or {}
+    errors: list[FieldError] = []
+    for index, row in enumerate(criteria):
+        if row["method"] != "check" or row["result"] != "passed":
+            continue
+        missing = [name for name in row["checks"]
+                   if records.get(name, {}).get("outcome", "missing") == "missing"]
+        if missing:
+            errors.append(FieldError(
+                f"criteria[{index}].checks",
+                "release requires a run_baseline_check receipt for each passed check criterion; "
+                "missing baseline receipt for: " + ", ".join(missing)))
     return errors
 
 
