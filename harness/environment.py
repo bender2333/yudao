@@ -1222,7 +1222,7 @@ class LocalEnvironment:
         before: TreeFacts | None = None
         try:
             # 动作前的公开树（工单 #1398）：与动作结束以后的读取一起构成回执里的前后差异
-            before = self._tree_facts()
+            before = await asyncio.to_thread(self._tree_facts)
             if process is not None:
                 result = await process(action, stop)
                 # 登记命令结束后主机立即取得的公开树核对结果随回执交回：附在回执上，步骤驱动在
@@ -1231,7 +1231,7 @@ class LocalEnvironment:
                 if workspace_error is not None:
                     output = {**output, "workspace_unrepresentable": workspace_error}
             else:
-                output, status = handler(action.input), "completed"
+                output, status = await asyncio.to_thread(handler, action.input), "completed"
         except UnrepresentableWorkspace:
             raise
         except IgnoreRulesUndecidable:
@@ -1242,7 +1242,7 @@ class LocalEnvironment:
             # 试用会话没有建立（缺少程序、就绪超时、进程提前退出、启动方式不可用）：
             # 失败回执带启动输出，会话不建立（浏览器与 computer use docs/design/browser-and-computer-use.md「试用工具」与故障矩阵）；
             # 开始之前被取消时按取消交回，进程树已经结束
-            tree_change, after_ref = self._tree_evidence(before)
+            tree_change, after_ref = await asyncio.to_thread(self._tree_evidence, before)
             if exc.cancelled:
                 return ActionReceipt(action_id=action.action_id, status="cancelled", output=exc.output,
                                      tree_change=tree_change, after_snapshot_ref=after_ref)
@@ -1258,7 +1258,7 @@ class LocalEnvironment:
         except BrowserSessionFailed as exc:
             # 浏览器会话没有建立、已经中断，或执行时 Playwright MCP 退出：
             # 回执为失败，带会话记录（状态已记为中断）
-            tree_change, after_ref = self._tree_evidence(before)
+            tree_change, after_ref = await asyncio.to_thread(self._tree_evidence, before)
             return ActionReceipt(action_id=action.action_id, status="failed", output=exc.output,
                                  error=str(exc), tree_change=tree_change, after_snapshot_ref=after_ref)
         except McpRefused as exc:
@@ -1267,13 +1267,14 @@ class LocalEnvironment:
             return ActionReceipt.refusal(action.action_id, str(exc))
         except Exception as exc:
             # 动作没有完成时同样带上前后差异：读回执的一方据此判断工作区有没有被改动（工单 #1398）
-            tree_change, after_ref = self._tree_evidence(before)
+            tree_change, after_ref = await asyncio.to_thread(self._tree_evidence, before)
             return ActionReceipt(action_id=action.action_id, status="failed", error=str(exc),
                                  tree_change=tree_change, after_snapshot_ref=after_ref)
         finally:
             with self._lock:
                 self._running.pop(action.action_id, None)
-        tree_change, after_ref = self._tree_evidence(before)
+        tree_change, after_ref = await asyncio.to_thread(
+            self._tree_evidence, before, reuse_before=action.kind == "read")
         return ActionReceipt(action_id=action.action_id, status=status, output=output,
                              tree_change=tree_change, after_snapshot_ref=after_ref)
 
@@ -1285,10 +1286,12 @@ class LocalEnvironment:
         except TreeError:
             return None
 
-    def _tree_evidence(self, before: TreeFacts | None) -> tuple[TreeChange | None, SnapshotRef | None]:
+    def _tree_evidence(
+        self, before: TreeFacts | None, *, reuse_before: bool = False,
+    ) -> tuple[TreeChange | None, SnapshotRef | None]:
         # 回执里的前后差异与终点快照的引用（工单 #1398）：动作结束以后读一次公开树，与动作前的那次
-        # 配成一对；两次读数有一次取不到时这两项都为空
-        after = self._tree_facts()
+        # 配成一对；纯读动作不改动工作区，直接复用动作前快照避免大仓库双倍全树哈希；两次读数有一次取不到时这两项都为空
+        after = before if reuse_before else self._tree_facts()
         change = None if before is None or after is None else TreeChange(
             before_digest=before.digest, after_digest=after.digest)
         return change, None if after is None else self._snapshot_ref(after)
