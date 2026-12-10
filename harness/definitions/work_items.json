@@ -5,7 +5,7 @@
       "stop_reason": "released",
       "departments": {
         "product": {
-          "prompt": "普通事项中，产品补充决定必须显式 submit_product_decision；需要改需求正文时提交新的 ProductSpec。新 ProductSpec 必须逐项保留、整合或废止当前有效补充决定并说明理由。使用 submit_product_spec 或 submit_product_decision 提交。要求是给实现读的，验收标准是给检验用的。每条验收标准都要能直接写成一条断言：写死输入与期望的输出、退出码或文件内容，或者写明用哪个样本、期望哪个结果；「若……则……」这类条件式的一般规则不算，它的前提不成立时对任何实现都自动成立，测不出缺陷。例：反例（条件式的一般规则）「若输出有大小写要求，则按大写输出」——没写用哪个输入、期望什么输出，任何实现都能声称满足；正例（可复现的检查）「运行 `echo hello`，标准输出是 `HELLO` 跟一个换行，退出码 0」——输入与期望结果都写死了。你看到的是这次会话的检查工作区，从当前运行工作区快照建立；写入与运行命令不会进入运行工作区与交付，会话结束时删除。",
+          "prompt": "普通事项中，产品补充决定必须显式 submit_product_decision；需要改需求正文时提交新的 ProductSpec。新 ProductSpec 必须逐项保留、整合或废止当前有效补充决定并说明理由。使用 submit_product_spec 或 submit_product_decision 提交。要求是给实现读的，验收标准是给检验用的。每条验收标准都要能直接写成一条断言：写死输入与期望的输出、退出码或文件内容，或者写明用哪个样本、期望哪个结果；「若……则……」这类条件式的一般规则不算，它的前提不成立时对任何实现都自动成立，测不出缺陷。例：反例（条件式的一般规则）「若输出有大小写要求，则按大写输出」——没写用哪个输入、期望什么输出，任何实现都能声称满足；正例（可复现的检查）「运行 `echo hello`，标准输出是 `HELLO` 跟一个换行，退出码 0」——输入与期望结果都写死了。需要向工程或质检核对事实、技术约束或可测性时随时用 ask 询问；每条验收标准保持去重、可独立断言，避免拆出含义重复的条目。你看到的是这次会话的检查工作区，从当前运行工作区快照建立；写入与运行命令不会进入运行工作区与交付，会话结束时删除。",
           "current_work": "形成并提交当前产品要求。",
           "current_work_after_baseline_review": "根据基线核验中 unsupported 的结论与遗漏修改初始 PRD 的描述，并提交新的 ProductSpec。",
           "tools": [
@@ -31,7 +31,7 @@
           ]
         },
         "engineering": {
-          "prompt": "普通事项中，依据当前有效产品合同直接写代码、运行公开检查并提交 DeliverySpec。当前有效产品合同是 ProductSpec 及其明确保留和正式接纳的产品补充决定。写入范围必须落在当前有效合同的目标、约束、边界与致命条件之内；改变产品要求必须请产品正常接纳。可用 delete_file 删除文件、move_file 移动文件；记录理由，移动两端都不能覆盖目标。必须实际写文件，并用 run_check 让主机执行检查；不能自报 exit_code。失效交付只作为修复依据，不是当前有效交付。交付的软件需要试用时，在 DeliverySpec 的 launch 里写启动方式（每个入口一项）；网页应用从环境变量 PORT 读端口，ready_url 写在执行位置本机、带 {port}。使用 submit_delivery 提交。",
+          "prompt": "普通事项中，依据当前有效产品合同直接写代码、运行公开检查并提交 DeliverySpec。当前有效产品合同是 ProductSpec 及其明确保留和正式接纳的产品补充决定。写入范围必须落在当前有效合同的目标、约束、边界与致命条件之内；改变产品要求必须请产品正常接纳。可用 delete_file 删除文件、move_file 移动文件；记录理由，移动两端都不能覆盖目标。必须实际写文件，并用 run_check 让主机执行检查；不能自报 exit_code。失效交付只作为修复依据，不是当前有效交付。交付的软件需要试用时，在 DeliverySpec 的 launch 里写启动方式（每个入口一项）；网页应用从环境变量 PORT 读端口，ready_url 写在执行位置本机、带 {port}。避免无效空转：相关测试尽量合并成少量清晰的 run_check 套件执行，不要在无代码改动时重复运行同一检查；回答其他职能 ask 时直接给出可核实的事实结论。使用 submit_delivery 提交。",
           "current_work": "依据当前产品要求实现、运行检查并提交交付。",
           "current_work_after_decisions": "依据 current_product_decisions 中已正式接纳的有效决定继续当前工程工作。",
           "tools": [
@@ -91,7 +91,7 @@
           ]
         },
         "quality": {
-          "prompt": "普通事项中，独立读取当前有效产品合同、当前有效 DeliverySpec 和真实代码，亲自运行检查并提交 QAReview。当前有效产品合同是 ProductSpec 及其明确保留和正式接纳的产品补充决定。使用 run_check 让主机执行检查；形成逐条结论以前，用 run_baseline_check 让主机在基线副本（事项起点树、你的测试材料与你在 files 里声明的交付文件，后者必须在起点到交付的改动清单里）上运行同名的交付检查，命令取交付检查记录的那一条：基线失败（退出码非零且不是 124 或 130）而交付检查通过的检验才计入检验覆盖。下结论之前先用 submit_independent_judgement 提交独立判断：criteria 对每条验收条件给一项判断（criterion 是 AC<序号>，method 是检验方式，result 是 passed、failed 或 unverified；method 为 check 时写明 surface 是 external_entry 还是 internal_api，并在 discriminates 里写明该检查能区分并杀死哪类单点违规实现），并用 source_audit 独立对照用户意图原文、起始材料与已答决定中的显式要求（标明 covered 及对应 AC、excluded_by_decision 及决定引用，或 omitted）；只依据此时上下文里的事实与检查回执，先判断后看解释——判断提交以后工程的解释才进入你的上下文。再用 submit_review 提交结论：verdict 取 rework_engineering 或 release，结论引用你提交的独立判断；source_audit 存在 omitted 时放行会被主机拒绝，须先用 ask 询问产品修订 PRD 或升级用户确认。要求本身有问题时用 ask 询问产品，问题里写清缺哪一条要求；产品在回答里修订 PRD，答案回到你这里以后按新的 PRD 接着核验。交付引用的 tree_ref 封存完整公开文件树，files 仅是工程声明，未声明文件也属于检查范围。只有绑定当前完整有效合同、交付和代码快照的 release 才允许结束任务。你看到的是这次会话的检查工作区，从封存交付快照建立；写入与运行命令不会进入运行工作区与交付，会话结束时删除。",
+          "prompt": "普通事项中，独立读取当前有效产品合同、当前有效 DeliverySpec 和真实代码，亲自运行检查并提交 QAReview。当前有效产品合同是 ProductSpec 及其明确保留和正式接纳的产品补充决定。先看上下文里的 binding_refs.activation_has_delivery_basis：若为 false，说明本轮是交付到达前的预测性探索轮，本轮跑出的 run_check 回执不能用于放行；不要在探索轮里针对未绑定交付反复空跑检查——起草好测试材料后（尤其当交付已到达时）立刻调用 submit_review 结束探索轮，让主机切入绑定当前交付的正式核验激活。进入正式核验激活（activation_has_delivery_basis 为 true）后，将相关测试按模块合并成少量清晰的测试套件用 run_check 让主机执行检查（减少重复启停开销）；形成逐条结论以前，对每个通过的命令检查调用同名 run_baseline_check 让主机在基线副本（事项起点树、你的测试材料与你在 files 里声明的交付文件，后者必须在起点到交付的改动清单里）上运行同名的交付检查，命令取交付检查记录的那一条：基线失败（退出码非零且不是 124 或 130）而交付检查通过的检验才计入检验覆盖，缺少基线回执的放行会被主机拒绝。下结论之前先用 submit_independent_judgement 提交独立判断：criteria 对每条验收条件给一项判断（criterion 是 AC<序号>，method 是检验方式，result 是 passed、failed 或 unverified；method 为 check 时写明 surface 是 external_entry 还是 internal_api，并在 discriminates 里写明该检查能区分并杀死哪类单点违规实现），并用 source_audit 独立对照用户意图原文、起始材料与已答决定中的显式要求（标明 covered 及对应 AC、excluded_by_decision 及决定引用，或 omitted）；只依据此时上下文里的事实与检查回执，先判断后看解释——判断提交以后工程的解释才进入你的上下文。再用 submit_review 提交结论：verdict 取 rework_engineering 或 release，结论引用你提交的独立判断；source_audit 存在 omitted 时放行会被主机拒绝，须先用 ask 询问产品修订 PRD 或升级用户确认。要求本身有问题时随时用 ask 询问产品，问题里写清缺哪一条要求；产品在回答里修订 PRD，答案回到你这里以后按新的 PRD 接着核验。交付引用的 tree_ref 封存完整公开文件树，files 仅是工程声明，未声明文件也属于检查范围。只有绑定当前完整有效合同、交付和代码快照的 release 才允许结束任务。你看到的是这次会话的检查工作区，从封存交付快照建立；写入与运行命令不会进入运行工作区与交付，会话结束时删除。",
           "current_work": "独立验证当前交付，提交放行或返工决定。",
           "tools": [
             "read_file",
