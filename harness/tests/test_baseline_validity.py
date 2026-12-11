@@ -267,6 +267,15 @@ def test_a_changed_tree_baseline_receipt_is_not_evidence():
     assert baseline_open_records([_criterion()], baseline)[0]["outcome"] == "missing"
 
 
+def test_latest_baseline_receipt_overrides_earlier_passing_receipt():
+    # receipts.jsonl 按时间先后追加（旧的在前、新的在后）：质检纠正参数重跑后的最新失败回执应覆盖早先的通过回执
+    baseline = baseline_records([_receipt("smoke", 0), _receipt("smoke", 1)], ["smoke"])
+    report = coverage_report([_criterion()], baseline=baseline)
+    assert report["covered"] == 1 and report["coverage_ratio"] == 1.0
+    assert report["baseline_valid"] is True
+    assert baseline_open_records([_criterion()], baseline) == [
+        {"criterion": "AC1", "checks": "smoke", "outcome": "failed"}]
+
 def test_non_check_methods_keep_their_own_evidence_path():
     # 试用用例与主机测量沿用各自的证据路径：检验有效性只适用于命令检查（docs/design/independent-verification.md「检验的有效性」最后一句）
     trial = [{"criterion": "AC1", "method": "trial", "result": "passed",

@@ -60,9 +60,9 @@ def _script() -> dict:
         # 声明不带交付文件，基线副本只有事项起点树（本项目还没有起点）——命令失败，交付通过
         "quality": [explore_turn(),
                     _baseline_turn,
-                    judgement_turn(checks={"smoke": 0}, criteria=_criteria()),
+                    judgement_turn(checks={"smoke": {"command": SMOKE_COMMAND}}, criteria=_criteria()),
                     review_turn("release", "checks passed on the current snapshot",
-                                checks={"smoke": 0}, criteria=_criteria())],
+                                checks={"smoke": {"command": SMOKE_COMMAND}}, criteria=_criteria())],
     }
 
 
