@@ -54,15 +54,20 @@ def _quality_reviews(system: LoopSystem, run_id: str, kind: str):
 
 
 def _wait_for_the_release_attempt(holder, run_id):
-    # 产品这一轮等质检把放行前面的检查跑完再继续：放行的调用排在检查之后，许可在这里紧接着做，
-    # 所以这一轮结束时放行一定已经在等待；等待期间交出流式片段，让质检的会话得到调度。
-    # 检查有两次（独立判断一次、放行一次，工单 #358）：第二次 run_check 写下以后放行才排上
+    # 产品这一轮等质检完成放行前的交付检查与基线检查；基线回执写下后，质检继续执行放行许可。
+    # 若输入仍在处理，放行调用留在安全节点上等待；产品保持本轮未完成并让出流式片段供质检继续。
+    # 质检有两次 run_check（独立判断与放行各一次）及一次基线检查（工单 #358、#1862）。
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        checks = [event for event in _events(holder["system"], run_id)
+        events = _events(holder["system"], run_id)
+        checks = [event for event in events
                   if event.type == EventType.TOOL_CALLED and event.department == "quality"
                   and (event.payload or {}).get("name") == "run_check"]
-        if len(checks) >= 2:
+        baseline_checks = [event for event in events
+                           if event.type == EventType.TOOL_CALLED and event.department == "quality"
+                           and (event.payload or {}).get("name") == "run_baseline_check"]
+        # 放行前还要完成基线检查；第二次 run_check 之后，放行调用仍未排到安全节点。
+        if len(checks) >= 2 and baseline_checks:
             holder["release_attempted"] = True
             return
         yield ModelStreamEvent(kind="stream_event", id="evt-wait")
@@ -193,19 +198,24 @@ def test_the_wait_writes_no_events_and_takes_no_model_steps(tmp_path):
     checks = [event.position for event in events
               if event.type == EventType.TOOL_CALLED and event.department == "quality"
               and (event.payload or {}).get("name") == "run_check"]
-    # 放行的调用排在放行检查之后：判断的检查先写，放行的检查是第二次（工单 #358）
+    # 判断与放行各有一次 run_check（工单 #358）；放行结论前还要完成一条基线检查回执（工单 #1862）。
     assert len(checks) == 2
-    release_attempt = checks[-1]
+    baseline_checks = [event.position for event in events
+                       if event.type == EventType.TOOL_CALLED and event.department == "quality"
+                       and (event.payload or {}).get("name") == "run_baseline_check"]
+    assert len(baseline_checks) == 1
+    # 基线回执之后到产品这一轮结束，是等待期间的事件区间。
+    release_wait_boundary = baseline_checks[-1]
     product_end = max(event.position for event in events
                       if event.type == EventType.ACTIVATION_FINISHED and event.department == "product")
-    assert release_attempt < product_end
-    during = [event for event in events if release_attempt < event.position < product_end]
+    assert release_wait_boundary < product_end
+    during = [event for event in events if release_wait_boundary < event.position < product_end]
     # 等待期间质检没有任何事件：没有 tool_started、tool_called，也没有新的模型请求
     # （独立判断与它的检查都写在放行的检查以前，工单 #358）
     assert [event.type for event in during if event.department == "quality"] == []
     steps_before = len([event for event in events
                         if event.type == EventType.MODEL_REQUESTED and event.department == "quality"
-                        and event.position < release_attempt])
+                        and event.position < release_wait_boundary])
     steps_during = len([event for event in events
                         if event.type == EventType.MODEL_REQUESTED and event.department == "quality"
                         and event.position < product_end])
