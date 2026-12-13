@@ -177,11 +177,17 @@ def test_accumulated_time_reaches_a_short_limit_after_restart(tmp_path):
         after = LoopSystem.for_testing(data_dir, FakeAdapter(killed.build_script(tail)),
                                        run_clock=clock, resume_on_startup=False)
         try:
+            check_departments = set()
+
             def reach_the_limit(event):
                 payload = event.payload or {}
-                if payload.get("name") != "run_check" or event.department != "quality":
+                if payload.get("name") != "run_check" or payload.get("ok") is not True:
                     return
-                clock.seconds = float(TIME_LIMIT_SEC + 1)
+                check_departments.add(event.department)
+                if check_departments == {"engineering", "quality"}:
+                    # 握手只保证两个检查进程都退出，不保证两条 TOOL_CALLED 回执已先后提交。
+                    # 在第二条成功回执的提交通知里推进时钟，确保停止事件排在两条回执之后。
+                    clock.seconds = float(TIME_LIMIT_SEC + 1)
 
             after_event(after, EventType.TOOL_CALLED, reach_the_limit)
             resumed = after.resume_startup_runs()
