@@ -86,16 +86,16 @@ def test_at_beyond_the_log_end_is_refused(data_dir):
 # 离开期间的报告与已看过
 
 def _converging_script():
-    # 与 happy_script 同一件事跑完，但质检下结论以前在基线副本上跑一次同名的交付检查（工单 #1181）：
-    # 检验的有效性成立（起点没有交付文件，命令失败、交付通过），覆盖计入分子，
-    # run 层收敛判定读到「未满足数 = 0」，离开期间的报告里这一项从「无法判定」走到「收敛中」
+    # 返工前交付快照里有脚本，基线起点树里没有；交付与基线必须运行同一条命令
+    command = f'"{sys.executable.replace(chr(92), "/")}" src/echo.py'
     return {
         "product": [product_spec()],
         "engineering": [delivery_turn(files={"src/echo.py": "print('delivered')\n"},
-                                      checks={"smoke": {"command": f'"{sys.executable.replace(chr(92), "/")}" src/echo.py'}})],
+                                      checks={"smoke": {"command": command}})],
         "quality": [explore_turn(), _baseline_turn,
                     judgement_turn(checks={"smoke": 0}),
-                    review_turn("release", "checks passed on the current snapshot", checks={"smoke": 0})],
+                    review_turn("release", "checks passed on the current snapshot",
+                                checks={"smoke": {"command": command}})],
     }
 
 
