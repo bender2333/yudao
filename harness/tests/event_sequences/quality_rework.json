@@ -2754,6 +2754,28 @@
   },
   {
    "event": "<evt#128>",
+   "type": "model_message",
+   "actor": "department:quality",
+   "department": "quality",
+   "state_before": "running",
+   "state_after": "running",
+   "parent_event_id": "<ses_qua#1>#69",
+   "session_id": "<ses_qua#1>",
+   "stop_reason": null,
+   "error": null,
+   "payload": {
+    "activation_id": "<act#8>",
+    "attempt_id": "<act#8>:root-1:work:attempt-1",
+    "context_event_id": "<ses_qua#1>#71",
+    "effective_contract_hash": "<sha256#30>",
+    "input_version": 1,
+    "logical_call_id": "<act#8>:root-1:work",
+    "purpose": "work",
+    "step_id": 1
+   }
+  },
+  {
+   "event": "<evt#129>",
    "type": "tool_called",
    "actor": "department:quality",
    "department": "quality",
@@ -2773,7 +2795,7 @@
    }
   },
   {
-   "event": "<evt#129>",
+   "event": "<evt#130>",
    "type": "model_attempt_finished",
    "actor": "department:quality",
    "department": "quality",
@@ -2796,7 +2818,7 @@
    }
   },
   {
-   "event": "<evt#130>",
+   "event": "<evt#131>",
    "type": "tool_started",
    "actor": "department:quality",
    "department": "quality",
@@ -2820,7 +2842,7 @@
    }
   },
   {
-   "event": "<evt#131>",
+   "event": "<evt#132>",
    "type": "tool_called",
    "actor": "department:quality",
    "department": "quality",
@@ -2850,7 +2872,7 @@
    }
   },
   {
-   "event": "<evt#132>",
+   "event": "<evt#133>",
    "type": "tool_started",
    "actor": "department:quality",
    "department": "quality",
@@ -2869,12 +2891,12 @@
     "id": "call-<act#8>-1-2",
     "input_version": 1,
     "logical_call_id": "<act#8>:root-1:work",
-    "name": "submit_review",
+    "name": "run_baseline_check",
     "step_id": 1
    }
   },
   {
-   "event": "<evt#133>",
+   "event": "<evt#134>",
    "type": "tool_called",
    "actor": "department:quality",
    "department": "quality",
@@ -2892,6 +2914,60 @@
     "id": "call-<act#8>-1-2",
     "input_version": 1,
     "logical_call_id": "<act#8>:root-1:work",
+    "name": "run_baseline_check",
+    "ok": true,
+    "purpose": "work",
+    "step_id": 1
+   },
+   "receipt": {
+    "exit_code": 0,
+    "qa_tests_hash": "<sha256#95>",
+    "tree_changed": false
+   }
+  },
+  {
+   "event": "<evt#135>",
+   "type": "tool_started",
+   "actor": "department:quality",
+   "department": "quality",
+   "state_before": "running",
+   "state_after": "running",
+   "parent_event_id": "<ses_qua#1>#69",
+   "session_id": "<ses_qua#1>",
+   "stop_reason": null,
+   "error": null,
+   "payload": {
+    "activation_id": "<act#8>",
+    "attempt": 1,
+    "attempt_id": "<act#8>:root-1:work:attempt-1",
+    "context_event_id": "<ses_qua#1>#71",
+    "effective_contract_hash": "<sha256#30>",
+    "id": "call-<act#8>-1-3",
+    "input_version": 1,
+    "logical_call_id": "<act#8>:root-1:work",
+    "name": "submit_review",
+    "step_id": 1
+   }
+  },
+  {
+   "event": "<evt#136>",
+   "type": "tool_called",
+   "actor": "department:quality",
+   "department": "quality",
+   "state_before": "running",
+   "state_after": "running",
+   "parent_event_id": "<ses_qua#1>#69",
+   "session_id": "<ses_qua#1>",
+   "stop_reason": null,
+   "error": null,
+   "payload": {
+    "activation_id": "<act#8>",
+    "attempt_id": "<act#8>:root-1:work:attempt-1",
+    "context_event_id": "<ses_qua#1>#71",
+    "effective_contract_hash": "<sha256#30>",
+    "id": "call-<act#8>-1-3",
+    "input_version": 1,
+    "logical_call_id": "<act#8>:root-1:work",
     "name": "submit_review",
     "ok": true,
     "purpose": "work",
@@ -2899,7 +2975,7 @@
    }
   },
   {
-   "event": "<evt#134>",
+   "event": "<evt#137>",
    "type": "proposal_submitted",
    "actor": "department:quality",
    "department": "quality",
@@ -2917,7 +2993,7 @@
    }
   },
   {
-   "event": "<evt#135>",
+   "event": "<evt#138>",
    "type": "qa_submitted",
    "actor": "department:quality",
    "department": "quality",
@@ -2929,7 +3005,7 @@
    "error": null,
    "payload": {
     "code_snapshot_hash": "<sha256#74>",
-    "content_hash": "<sha256#151>",
+    "content_hash": "<sha256#153>",
     "delivery_spec_hash": "<sha256#78>",
     "effective_contract_hash": "<sha256#30>",
     "id": "<qa#2>",
@@ -2943,7 +3019,7 @@
    }
   },
   {
-   "event": "<evt#136>",
+   "event": "<evt#139>",
    "type": "run_done",
    "actor": "system",
    "department": "quality",
@@ -2958,7 +3034,7 @@
    }
   },
   {
-   "event": "<evt#137>",
+   "event": "<evt#140>",
    "type": "activation_finished",
    "actor": "system",
    "department": "quality",
@@ -2991,7 +3067,7 @@
   "input_version": 1,
   "processed_input_version": 1,
   "product_work_input_version": 1,
-  "stream_version": 137,
+  "stream_version": 140,
   "definitions_version": "<definitions>",
   "parameters_version": "<parameters>"
  },

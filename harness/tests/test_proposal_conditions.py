@@ -218,8 +218,14 @@ def test_a_check_receipt_from_another_activation_is_rejected():
 
 
 def test_a_review_of_a_current_delivery_is_accepted():
+    baseline = CheckReceipt(
+        name="smoke", department="quality", exit_code=1, summary="baseline failed", snapshot_hash=TREE,
+        bindings={"product_spec": SPEC_HASH, "contract": CONTRACT_HASH, "delivery_spec": DELIVERY_HASH},
+        product_spec_hash=SPEC_HASH, delivery_spec_hash=DELIVERY_HASH, effective_contract_hash=CONTRACT_HASH,
+        activation_id="act_q", baseline=True,
+    )
     decision = evaluate_proposal(adjudication_view(_review_projection()), department="quality",
-                                 facts=_facts(_quality_receipt()),
+                                 facts=_facts(_quality_receipt(), baseline),
                                  proposal=_review_proposal(), tightening=WATCHED_OUTPUTS,
                                  events=_judgement_events())
     assert decision.accepted, decision.error_dicts

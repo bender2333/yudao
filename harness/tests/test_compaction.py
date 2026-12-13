@@ -7,6 +7,7 @@ import pytest
 from harness.compaction import (
     CompactionCheckpoint,
     CompactionError,
+    clear_old_tool_results,
     finish_compaction,
     plan_compaction,
     visible_history,
@@ -274,5 +275,53 @@ def test_the_failure_list_comes_right_after_the_summary_and_never_without_a_chec
     assert plain == [record["item"] for record in records]
     assert all(item != FAILURE_SECTION for item in plain)
 
+
+def test_million_token_window_compaction_reclaims_headroom_instead_of_looping_every_step():
+    # 守 R3（1M 窗口 + 100k 工作上限）：压缩后按 threshold//5 与 history_keep_tokens 保留尾部，
+    # 一次压缩就释放大块缓冲，后续追加多步不再每步触发压缩。
+    records = _history(52, 8000)
+    plan = plan_compaction(records, None, 1_048_576, PINNED, TOOLS,
+                           output_limit=65_536, work_limit_tokens=100_000,
+                           history_keep_tokens=20_000)
+    assert plan is not None
+    checkpoint = finish_compaction(plan, _output("Compact summary of earlier 40 steps."))
+    assert checkpoint is not None and checkpoint.boundary
+    shown = visible_history(records, checkpoint)
+    after_tokens = estimate_tokens(json_dumps({"input": [*PINNED, *shown], "tools": TOOLS}))
+    # 压完后必须明显低于 100k（保留 <= 20k 历史 + 摘要 + pinned）
+    assert after_tokens < 35_000
+    # 再追加 10 步（约 20k tokens），仍不应立刻再触发压缩
+    extended = [*records, *[_record(52 + i, {"id": f"msg-{52 + i}", "type": "message", "role": "assistant",
+                                              "content": [{"type": "output_text", "text": "y" * 8000}]})
+                            for i in range(1, 11)]]
+    assert plan_compaction(extended, checkpoint, 1_048_576, PINNED, TOOLS,
+                           output_limit=65_536, work_limit_tokens=100_000,
+                           history_keep_tokens=20_000) is None
+
+
+def test_old_tool_results_are_cleared_before_triggering_llm_compaction():
+    # 守 R3（旧工具输出零成本折叠）：超过 tool_result_keep_tokens 的旧工具输出被折叠后，
+    # 若节省 >= tool_result_clear_min_tokens 且回落到阈值以下，不发 LLM 压缩请求；原始 records 不变。
+    records = []
+    for step in range(1, 16):
+        call_id = f"call-{step}"
+        records.append(_record(step * 2 - 1, {"id": f"c-{step}", "type": "function_call",
+                                              "name": "read_file", "call_id": call_id, "arguments": "{}"}, step=step))
+        records.append(_record(step * 2, {"type": "function_call_output", "call_id": call_id,
+                                          "output": f"step-{step}-" + "A" * 32_000}, step=step))
+    original = deepcopy(records)
+    assert _local_tokens(records) > 100_000
+    # 开启旧工具输出折叠：保留最近 40k，至少省 20k → 折叠后低于 100k，跳过 LLM 压缩
+    assert plan_compaction(records, None, 1_048_576, PINNED, TOOLS,
+                           output_limit=65_536, work_limit_tokens=100_000,
+                           history_keep_tokens=20_000,
+                           tool_result_keep_tokens=40_000,
+                           tool_result_clear_min_tokens=20_000) is None
+    assert records == original
+    cleared, saved = clear_old_tool_results([r["item"] for r in records],
+                                            keep_tokens=40_000, clear_min_tokens=20_000)
+    assert saved >= 20_000
+    assert cleared[-1]["output"].startswith("step-15-")
+    assert cleared[1]["output"].startswith("[cleared older tool output;")
 
 

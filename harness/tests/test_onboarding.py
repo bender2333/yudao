@@ -1,4 +1,5 @@
 from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
@@ -305,6 +306,8 @@ def test_a_timed_out_check_is_treated_like_a_failing_check(tmp_path):
     result = system.activate_once(run_id)
     assert has_new_work(result, "quality"), result.status
     projection = system.project(run_id)
+    # 质检这一轮在测试里由主机回执替身表示；显式登记本轮激活，遵守核验合同的当前激活门。
+    projection = replace(projection, last_activations={**projection.last_activations, "quality": "act_quality"})
     workspace = system.workspace(run_id)
     facts = workspace.snapshot().facts
     spec = projection.product_spec
@@ -312,7 +315,7 @@ def test_a_timed_out_check_is_treated_like_a_failing_check(tmp_path):
     receipt = CheckReceipt(name="slow", department="quality", exit_code=TIMEOUT_EXIT_CODE,
                            summary="check timed out after 600s", snapshot_hash=facts.digest,
                            bindings={"product_spec": spec.content_hash},
-                           product_spec_hash=spec.content_hash, activation_id=projection.last_activations.get("quality"))
+                           product_spec_hash=spec.content_hash, activation_id="act_quality")
     facts = facts.model_copy(update={"checks": (*facts.checks, receipt)})
     unexplained = {
         "kind": "baseline_review", "verdict": "consistent",

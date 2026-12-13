@@ -227,10 +227,11 @@ def test_a_release_waits_for_the_product_input_inside_the_commit(tmp_path):
     projection, receipt = _delivery_ready(system.project(run_id))
     events = tuple(system.store.list_events(run_id))
     assert pending_product_input(projection, list(events))
+    baseline = replace(receipt, exit_code=1, summary="baseline failed", baseline=True)
     tightened = WATCHED_OUTPUTS.submission(_structured(
         projection, "quality",
         review("release", "verified", checks=["smoke"], basis_delivery_spec_hash=DELIVERY),
-        facts=_facts(receipt),
+        facts=_facts(receipt, baseline),
         events=(*events, _judgement_event(spec_hash=projection.product_spec.content_hash)), commit=True))
     assert tightened.wait and not tightened.accepted
 
@@ -244,10 +245,11 @@ def test_a_release_waits_for_the_input_the_definitions_in_force_give(tmp_path):
     system, run_id = _accepted(tmp_path)
     projection, receipt = _delivery_ready(system.project(run_id))
     events = tuple(system.store.list_events(run_id))
+    baseline = replace(receipt, exit_code=1, summary="baseline failed", baseline=True)
     tightened = WATCHED_OUTPUTS.submission(_structured(
         projection, "quality",
         review("release", "verified", checks=["smoke"], basis_delivery_spec_hash=DELIVERY),
-        facts=_facts(receipt),
+        facts=_facts(receipt, baseline),
         events=(*events, _judgement_event(spec_hash=projection.product_spec.content_hash)),
         commit=True, definitions=definitions))
     assert tightened.wait and not tightened.accepted
@@ -297,9 +299,19 @@ def test_release_requires_every_verifier_to_conclude_on_the_same_delivery(tmp_pa
         proposal = review("release", "通过", basis_delivery_spec_hash=DELIVERY)
         judgement = _judgement_event(spec_hash=projection.product_spec.content_hash)
 
+        baseline = replace(receipt, department=INSPECTOR, exit_code=1, summary="other verifier baseline",
+                           baseline=True)
+        without_quality_baseline = WATCHED_OUTPUTS.submission(_structured(
+            projection, "quality", proposal, facts=_facts(receipt, baseline),
+            events=(judgement,), definitions=definitions))
+        assert any("run_baseline_check" in error.message for error in without_quality_baseline.errors)
+
+        baseline = replace(receipt, exit_code=1, summary="quality baseline", baseline=True)
+
         def decide():
             return WATCHED_OUTPUTS.submission(_structured(
-                projection, "quality", proposal, facts=_facts(receipt), events=(judgement,), definitions=definitions))
+                projection, "quality", proposal, facts=_facts(receipt, baseline),
+                events=(judgement,), definitions=definitions))
 
         first = decide()
         assert first.accepted and not first.ends_run

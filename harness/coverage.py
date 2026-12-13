@@ -89,9 +89,9 @@ def baseline_outcome(exit_code: Any) -> str:
 def baseline_records(receipts: Sequence[Any], checks: Sequence[str]) -> dict[str, Any]:
     """本次激活的基线回执按检查名归并（工单 #1181）。
 
-    输入是工作区事实里本部门的回执（新的在前取最新），`checks` 是逐条结论引用的检查名；
-    输出是检查名 → {outcome, exit_code, summary, tree_changed}，以及 `complete`（引用的每个名字
-    都有回执）。tree_changed 的回执不是证据：它与改动树的交付回执一样不绑定到原来的快照。
+    输入是工作区事实里的回执（receipts.jsonl 按追加顺序，旧的在前、新的在后），`checks` 是逐条结论引用的检查名；
+    同名基线回执取最新一条有效的（tree_changed 的回执不参与归并），输出检查名 →
+    {outcome, exit_code, summary}，以及 `complete`（引用的每个名字都有回执）。
     """
     by_name: dict[str, Any] = {}
     for receipt in receipts:
@@ -100,8 +100,6 @@ def baseline_records(receipts: Sequence[Any], checks: Sequence[str]) -> dict[str
         if getattr(receipt, "tree_changed", False):
             continue
         name = str(getattr(receipt, "name", ""))
-        if name in by_name:
-            continue
         by_name[name] = {
             "name": name,
             "outcome": baseline_outcome(getattr(receipt, "exit_code", None)),

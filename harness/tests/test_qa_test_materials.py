@@ -96,17 +96,16 @@ def test_qa_writes_test_and_runs_check(tmp_path: Path) -> None:
     qa_sub = next(e for e in events if e.type == EventType.QA_SUBMITTED)
     assert qa_sub.payload["checks"][0]["qa_tests_hash"] == saved.payload["content_hash"]
     # 逐条结论与放行记录里的三个数随放行载荷写进事实（工单 #151）：一条验收条件、可执行检验、通过。
-    # 这一次激活只跑了交付检查、没有跑基线（工单 #1181）：命令检查的覆盖不计入分子，baseline_valid 为假
+    # 这一次激活的测试脚本在基线上也退出 0（工单 #1181 / #1841）：已运行基线检查但基线也通过，
+    # 命令检查的覆盖不计入分子，baseline_valid 为假，放行记录写明 outcome=passed
     assert [item["criterion"] for item in qa_sub.payload["criteria"]] == ["AC1"]
     # changed 是改判的条数（工单 #1190）：判断与结论都是 passed，没有改判
     assert qa_sub.payload["coverage"] == {"criteria_total": 1, "executable": 1, "covered": 0,
                                           "coverage_ratio": 0.0, "model_reading": 0, "open": 0, "changed": 0,
                                           "baseline_valid": False}
     assert qa_sub.payload["open_criteria"] == []
-    # 基线明细写进放行记录：缺少基线回执（工单 #1181）
     assert qa_sub.payload["baseline_checks"] == [{"criterion": "AC1", "checks": "qa_smoke",
-                                                  "outcome": "missing"}]
-    # 说明工件的引用与逐条结论引用的检查回执输出工件都在
+                                                  "outcome": "passed"}]
     assert len(qa_sub.payload["evidence_refs"]) >= 2
 
 
@@ -233,6 +232,7 @@ def test_qa_modifying_test_materials_rejects_release_with_old_receipt_until_reru
         turn = review_turn("release", "release with rerun check", checks={"qa_check": check_spec})(call)
         return ModelResponse(output=[
             _call("qa-check-2", "run_check", check_spec),
+            _call("qa-baseline-2", "run_baseline_check", {"name": "qa_check"}),
             _call("qa-release-2", "submit_review",
                   {key: value for key, value in turn.proposal.items() if key != "kind"}),
         ])

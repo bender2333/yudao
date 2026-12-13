@@ -93,9 +93,8 @@ def test_a_tool_step_stops_with_host_commit_error_when_ignore_rules_cannot_be_de
     system = _system(tmp_path, [write_the_ignore_file])
     run_id = system.create_run("Ignore rules cannot be decided after a tool wrote them")
     _cannot_decide_the_ignore_rules(monkeypatch)
-
-    result = system.run_until_stop(run_id)
-
+    assert system.activate_once(run_id).product_spec is not None
+    result = system.activate_once(run_id)
     assert (result.status, result.stop_reason) == ("failed", "host_commit_error"), (
         result.status, result.stop_reason, _failure_message(system, run_id))
     assert DIAGNOSTIC in _failure_message(system, run_id)

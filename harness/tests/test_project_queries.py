@@ -1428,12 +1428,12 @@ def test_loop_facts_carry_their_source_position_and_kind(data_dir):
     assert positions["sign"] < positions["round"] < positions["parcel"] < positions["stamp"] < positions["box"]
     assert positions["box"] == settled.position
     assert row.refs["sign"].source == "user" and row.refs["stamp"].source == "role_statement"
-    # 同一份事件序列推出同一个位置：按位置读取（重放）时，采纳之前的那一份没有箱子，其余来源与现在相同
+    # 按时间读取时，单次 verifier release 尚未成为事项的最终放行；必须等 RUN_DONE 复合完所有核验结论。
     before = application.query("project.loop", ProjectLoop(project_id=project_id, at=positions["stamp"])).data
     before_row = next(item for item in before.work_items if item.work_item_id == work_item_id)
     assert before_row.refs["sign"] == row.refs["sign"]
     assert before_row.refs["parcel"] == row.refs["parcel"]
-    assert before_row.refs["stamp"] == row.refs["stamp"]
+    assert "stamp" not in before_row.refs
     assert "box" not in before_row.refs
     # 同一份事件序列推出同一个位置：再读一次这份快照，六个来源一个也不变
     again = application.query("project.loop", ProjectLoop(project_id=project_id)).data

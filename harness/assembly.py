@@ -14,8 +14,8 @@ from .adapters.base import ProviderError
 from .artifacts import ArtifactStore
 # 每一步装配的输入（身份、版本、路由的工作引用）与窗口的取值是装配契约的输入，定义在契约模块里；这里照旧导出
 from .assembly_contract import ModelLimits, StepFrame
-from .compaction import (CompactionCheckpoint, CompactionError, CompactionPlan, finish_compaction, plan_compaction,
-                         request_input_tokens, response_reserve, visible_history)
+from .compaction import (CompactionCheckpoint, CompactionError, CompactionPlan, clear_old_tool_results,
+                         finish_compaction, plan_compaction, request_input_tokens, response_reserve, visible_history)
 from .context import AssembledContext, ContextAssembler, department_work_text
 from .definitions import DEFINITIONS
 from .event_store import EventStore
@@ -71,6 +71,17 @@ def work_limit_tokens() -> int:
     # 工作上限取规则登记中的现值（模型管理 docs/design/model-management.md「预留与阈值」）：窗口很大时压缩阈值也不超过它
     return int(DEFINITIONS.rule_value("context.work_limit_tokens"))
 
+
+def history_keep_tokens() -> int:
+    return int(DEFINITIONS.rule_value("context.history_keep_tokens"))
+
+
+def tool_result_keep_tokens() -> int:
+    return int(DEFINITIONS.rule_value("context.tool_result_keep_tokens"))
+
+
+def tool_result_clear_min_tokens() -> int:
+    return int(DEFINITIONS.rule_value("context.tool_result_clear_min_tokens"))
 
 def previous_usage_tokens(events: list[Event], *, department: str,
                           session_id: str | None = None) -> int | None:
@@ -332,14 +343,20 @@ class ContextAssembly:
         # 回放前按本次调用目标筛掉来源不同的推理内容与该协议专用的条目 ID
         frame, limits = pinned.frame, pinned.limits
         replay_history = replayable_history(history, pinned.call_target)
-        checkpoint, checkpoint_id = self._checkpoint(pinned)
+        checkpoint, checkpoint_id = self._checkpoint(pinned, replay_history)
         # 判断要不要压缩用的用量：上一次工作请求的上游回报用量与本次本地估算中较大的一个（docs/design/model-management.md「用量」）
         previous = previous_usage_tokens(pinned.events, department=frame.department,
                                         session_id=frame.session_id)
+        limit = work_limit_tokens()
+        tr_keep = tool_result_keep_tokens()
+        tr_clear_min = tool_result_clear_min_tokens()
         plan = None if defer_compaction else plan_compaction(
             replay_history, checkpoint, limits.context_window, pinned.context.input_items,
             pinned.context.tools, output_limit=limits.output_limit,
-            previous_usage_tokens=previous, work_limit_tokens=work_limit_tokens())
+            previous_usage_tokens=previous, work_limit_tokens=limit,
+            history_keep_tokens=history_keep_tokens(),
+            tool_result_keep_tokens=tr_keep,
+            tool_result_clear_min_tokens=tr_clear_min)
         if plan is not None:
             context = self.assembler.assemble_compaction(
                 pinned.context, input_items=plan.input_items, source_refs=plan.source_refs,
@@ -354,11 +371,23 @@ class ContextAssembly:
                 limit_tokens=self.assembler.rules.failure_list_tokens,
                 entry_chars=self.assembler.rules.failure_entry_chars,
             )
+            shown_history = visible_history(
+                replay_history, checkpoint,
+                failure_list=None if failed_attempts is None else failed_attempts.item,
+            )
+            if not defer_compaction:
+                threshold = min(limits.context_window - limits.reserve, limit)
+                active_tokens = request_input_tokens(
+                    [*pinned.context.input_items, *shown_history], pinned.context.tools, limits.output_limit,
+                )
+                if active_tokens > threshold or (previous is not None and previous > threshold):
+                    shown_history, _ = clear_old_tool_results(
+                        shown_history, keep_tokens=tr_keep, clear_min_tokens=tr_clear_min,
+                    )
             context = self.assembler.assemble(
                 pinned.projection, department=frame.department, session_id=frame.session_id,
                 activation_id=frame.activation_id, step_id=pinned.step_id, prompt=frame.prompt,
-                history=visible_history(replay_history, checkpoint,
-                                        failure_list=None if failed_attempts is None else failed_attempts.item),
+                history=shown_history,
                 compaction_event_id=checkpoint_id,
                 context_window=limits.context_window, max_output_tokens=limits.output_limit,
                 guidance=pinned.guidance,
@@ -384,26 +413,54 @@ class ContextAssembly:
             return None
         return CompactionResult(checkpoint, step.compaction_plan, step.context.manifest.compaction_event_id)
 
-    def _checkpoint(self, pinned: PinnedStep) -> tuple[CompactionCheckpoint | None, str | None]:
-        # 摘要必须与它的原始工件一致
+    def _checkpoint(
+        self, pinned: PinnedStep, replay_history: list[dict[str, Any]] | None = None,
+    ) -> tuple[CompactionCheckpoint | None, str | None]:
+        # 摘要必须与它的原始工件一致；主线会话与询问分支的压缩检查点按会话隔离：
+        # 1. 主线会话绝不复用询问分支写下的压缩检查点；
+        # 2. 询问分支优先复用本分支自己的压缩检查点，其次只复用在分支起点之前由主线写下、
+        #    且与分支过滤后的 replay_history 前缀摘要兼容的检查点（过滤未完成步骤时安全回退）。
         frame, projection = pinned.frame, pinned.projection
-        recorded = next((item for item in reversed(projection.compactions)
-                         if item["department"] == frame.department
-                         and item["effective_contract_hash"] == frame.effective_contract_hash
-                         and item["input_version"] == frame.input_version
-                         and item["prompt_version"] == frame.prompt.version
-                         and item["prompt_hash"] == frame.prompt.prompt_ref.content_hash), None)
-        if recorded is None:
-            return None, None
-        if recorded["run_id"] != projection.run_id:
-            raise CompactionError("Compaction checkpoint belongs to a different run")
-        checkpoint = CompactionCheckpoint(**recorded["checkpoint"])
-        summary = self.artifacts.get_for_run(projection.run_id, ArtifactRef(**recorded["summary_ref"])).decode("utf-8")
-        if summary != checkpoint.summary:
-            raise CompactionError("Compaction summary does not match its original artifact")
-        return checkpoint, recorded["source_event_id"]
-
-
+        events_by_id = {event.event_id: event for event in pinned.events}
+        branch_sessions = {
+            event.payload["branch_session_id"]: event.stream_version
+            for event in pinned.events
+            if event.type == EventType.ASK_STARTED and "branch_session_id" in event.payload
+        }
+        is_branch = frame.session_id in branch_sessions
+        branch_start_version = branch_sessions.get(frame.session_id) if is_branch else None
+        for item in reversed(projection.compactions):
+            if (item["department"] != frame.department
+                    or item["effective_contract_hash"] != frame.effective_contract_hash
+                    or item["input_version"] != frame.input_version
+                    or item["prompt_version"] != frame.prompt.version
+                    or item["prompt_hash"] != frame.prompt.prompt_ref.content_hash):
+                continue
+            source_event = events_by_id.get(item["source_event_id"])
+            source_session = source_event.session_id if source_event is not None else None
+            if is_branch:
+                if source_session != frame.session_id:
+                    if source_session in branch_sessions:
+                        continue
+                    if (source_event is not None and branch_start_version is not None
+                            and source_event.stream_version >= branch_start_version):
+                        continue
+            else:
+                if source_session in branch_sessions:
+                    continue
+            if item["run_id"] != projection.run_id:
+                raise CompactionError("Compaction checkpoint belongs to a different run")
+            checkpoint = CompactionCheckpoint(**item["checkpoint"])
+            summary = self.artifacts.get_for_run(projection.run_id, ArtifactRef(**item["summary_ref"])).decode("utf-8")
+            if summary != checkpoint.summary:
+                raise CompactionError("Compaction summary does not match its original artifact")
+            if is_branch and source_session != frame.session_id and replay_history is not None:
+                try:
+                    visible_history(replay_history, checkpoint)
+                except CompactionError:
+                    continue
+            return checkpoint, item["source_event_id"]
+        return None, None
 def _context_parts(context: AssembledContext) -> list[dict[str, Any]]:
     # 上下文清单列出的每一段材料连同原文，写成 context_parts 工件
     if len(context.parts) != len(context.manifest.injected):

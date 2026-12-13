@@ -104,8 +104,14 @@ def _event(event_id: str, event_type: str, position: int, payload: dict) -> Even
 
 def _request(projection, proposal: dict, *, events: list[Event]) -> TightenRequest:
     spec_hash = projection.product_spec.content_hash
+    baseline = CheckReceipt(
+        name="smoke", department="quality", exit_code=1, summary="baseline failed", snapshot_hash=TREE,
+        bindings={"product_spec": spec_hash, "contract": CONTRACT, "delivery_spec": DELIVERY},
+        product_spec_hash=spec_hash, delivery_spec_hash=DELIVERY, effective_contract_hash=CONTRACT,
+        activation_id="act_q", baseline=True,
+    )
     return TightenRequest(department="quality", state=projection, proposal=proposal,
-                          minimal=minimal_of(projection), facts=_facts(_receipt(spec_hash)), events=tuple(events))
+                          minimal=minimal_of(projection), facts=_facts(_receipt(spec_hash), baseline), events=tuple(events))
 
 
 def _errors(tightened) -> list[tuple[str, str]]:
