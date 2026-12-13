@@ -24,7 +24,6 @@ from typing import Any
 
 import pytest
 
-from harness.adapters.fake import FakeAdapter
 from harness.app.application import Application
 from harness.app.contracts import Accepted
 from harness.app.form_commands import OrganizationAdopt
@@ -36,6 +35,7 @@ from harness.proposals import delivery_turn, product_spec
 from harness.runtime import LoopSystem
 from harness.tests.event_sequence import normalized_run
 from harness.tests.helpers import quality_turns
+from harness.tests.signals import SignallingAdapter
 from harness.tightening import WATCHED_OUTPUTS
 
 GOAL = "做一个可以长期演进的逐行文本处理工具。"
@@ -102,8 +102,14 @@ def _run_item(tmp_path: Path, definitions: Definitions, form: str | None,
               names: tuple[str, str, str]) -> tuple[LoopSystem, str]:
     """开一个实例，按需把项目的形态换掉，跑完一个事项；返回实例与 run。"""
     forms = {DEFAULT_FORM: (DEFINITIONS, WATCHED_OUTPUTS), RENAMED_FORM: (definitions, WATCHED_OUTPUTS)}
+    # 工程先等质检提交预测性探索被拒绝的事件，确保测试文件写入和探索结论先于交付写入。
+    _, engineering, verifier = names
+    signal = "quality_predictive_review_rejected"
+    adapter = SignallingAdapter(script(names), waits={(engineering, 0): signal})
     system = LoopSystem.for_testing(tmp_path / f"loop-{form or DEFAULT_FORM}",
-                                    FakeAdapter(script(names)), forms=forms, resume_on_startup=False)
+                                    adapter, forms=forms, resume_on_startup=False)
+    adapter.watch(system, lambda event: adapter.signals.fire(signal)
+                  if event.type == EventType.PROPOSAL_REJECTED and event.department == verifier else None)
     application = Application(system)
     project_id = system.projects.register("同一个事项", GOAL)
     if form is not None:
@@ -121,6 +127,7 @@ def _run_item(tmp_path: Path, definitions: Definitions, form: str | None,
     _, run_id = system.projects.start_work_item(project_id, "补用法一节")
     ended = system.run_until_stop(run_id)
     assert ended.status == "done", ended.error
+    assert not adapter.wait_failures, adapter.wait_failures
     return system, run_id
 
 
