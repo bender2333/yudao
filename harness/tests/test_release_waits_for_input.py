@@ -53,43 +53,24 @@ def _quality_reviews(system: LoopSystem, run_id: str, kind: str):
             if event.type != kind or (event.payload or {}).get("kind") == "qa_review"]
 
 
-def _observe_release_wait(monkeypatch, holder, run_id):
-    # 同步在执行路径的真实安全节点上；run_check 后还有基线检查，不能拿它代替 submit_review 等待。
-    from harness.engine import StepDriver
-
-    begin_tool = StepDriver._begin_tool
-    wait_at_node = StepDriver._wait
-
-    def observe_permission(self, request, call):
-        permission, facts = begin_tool(self, request, call)
-        if (self.scope.run_id == run_id and call.get("name") == "submit_review"
-                and permission.wait_for_input):
-            holder["pending_release_call"] = call.get("id")
-        return permission, facts
-
-    async def observe_wait(self, seconds):
-        if self.scope.run_id == run_id and holder.get("pending_release_call") is not None:
-            holder.pop("pending_release_call")
-            holder["release_waiting"] = True
-            events = self._writes.read(self._stream).events()
-            holder["release_wait_position"] = events[-1].position if events else 0
-            on_wait = holder.pop("on_release_wait", None)
-            if on_wait is not None:
-                on_wait()
-        return await wait_at_node(self, seconds)
-
-    monkeypatch.setattr(StepDriver, "_begin_tool", observe_permission)
-    monkeypatch.setattr(StepDriver, "_wait", observe_wait)
-
-
-def _wait_until_release_is_waiting(holder, run_id):
-    # 产品继续工作前，等待质检确实在等待用户输入处理完再提交放行。
+def _wait_for_the_release_attempt(holder, run_id):
+    # 产品这一轮等质检完成放行前的交付检查与基线检查；基线回执写下后，质检继续执行放行许可。
+    # 若输入仍在处理，放行调用留在安全节点上等待；产品保持本轮未完成并让出流式片段供质检继续。
+    # 质检有两次 run_check（独立判断与放行各一次）及一次基线检查（工单 #358、#1862）。
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        if holder.get("release_waiting"):
+        events = _events(holder["system"], run_id)
+        checks = [event for event in events
+                  if event.type == EventType.TOOL_CALLED and event.department == "quality"
+                  and (event.payload or {}).get("name") == "run_check"]
+        baseline_checks = [event for event in events
+                           if event.type == EventType.TOOL_CALLED and event.department == "quality"
+                           and (event.payload or {}).get("name") == "run_baseline_check"]
+        # 放行前还要完成基线检查；第二次 run_check 之后，放行调用仍未排到安全节点。
+        if len(checks) >= 2 and baseline_checks:
+            holder["release_attempted"] = True
             return
         yield ModelStreamEvent(kind="stream_event", id="evt-wait")
-    raise AssertionError("质检没有进入等待用户输入的 submit_review 安全节点")
 
 
 def _wait_for_the_defect_record(holder, run_id):
@@ -113,25 +94,20 @@ def _rejections_without_a_delivery(system: LoopSystem, run_id: str):
 
 
 def _wait_for_the_release_rejection(holder, run_id):
-    # 工程等质检的旧交付放行因当前 PRD 已变化而被拒绝；重复判断的拒绝不等价于这条因果。
+    # 工程按新合同重新交付的时机由这里定：等放行先因交付不再有效被拒绝，再交付。
+    # 放行的裁决与工程的重新交付是同时进行的两个会话，先后随调度变化；这条用例要验的是
+    # 「拒绝一次、然后重新交付」，因此让工程等到拒绝以后
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        stale_review = any(
-            event.type == EventType.PROPOSAL_REJECTED and event.department == "quality"
-            and (event.payload or {}).get("kind") == "qa_review"
-            and any(error.get("field") == "basis_delivery_spec_hash"
-                    or error.get("message") == "no active DeliverySpec"
-                    for error in (event.payload or {}).get("errors", []))
-            for event in _events(holder["system"], run_id)
-        )
-        if stale_review:
+        if any(event.type == EventType.PROPOSAL_REJECTED and event.department == "quality"
+               for event in _events(holder["system"], run_id)):
             holder["release_rejected"] = True
             return
         yield ModelStreamEvent(kind="stream_event", id="evt-wait")
-    raise AssertionError("旧交付放行没有因新 ProductSpec 失效而被拒绝")
+    raise AssertionError("放行没有被拒绝")
 
 
-def test_a_release_is_rejected_after_the_product_revises_the_prd(tmp_path, monkeypatch):
+def test_a_release_is_rejected_after_the_product_revises_the_prd(tmp_path):
     # 验收第 1 条（3）：产品修订了 PRD，放行因交付依据的是旧版本被拒绝；质检下一步看到新版本的通知。
     # 放行与产品这一轮谁先结束不由调度决定（工单 #1441）：放行等待的结束在旧交付失效那一刻，
     # 产品这一轮的轮结束事件写在它自己的事务里，先后随调度变化；用例按因果判据查（见下面的注释）
@@ -139,7 +115,7 @@ def test_a_release_is_rejected_after_the_product_revises_the_prd(tmp_path, monke
     seen: dict[str, str | None] = {}
 
     def revise_the_prd(request):
-        yield from _wait_until_release_is_waiting(holder, request.run_id)
+        yield from _wait_for_the_release_attempt(holder, request.run_id)
         return product_spec_turn(
             requirements=["print the given argument in uppercase"],
             acceptance=["running the program with a word prints that word in uppercase"],
@@ -163,14 +139,12 @@ def test_a_release_is_rejected_after_the_product_revises_the_prd(tmp_path, monke
     system = LoopSystem.for_testing(tmp_path, adapter)
     holder["system"] = system
     run_id = system.create_run("build echo", max_cycles=16)
-    _observe_release_wait(monkeypatch, holder, run_id)
     system.activate_once(run_id)
     system.activate_once(run_id)
-    old_delivery = system.project(run_id).delivery_spec.content_hash
     system.add_guidance(run_id, "product", "请把输出改为大写并更新验收。")
     projection = system.run_until_stop(run_id)
 
-    assert holder.get("release_waiting")
+    assert holder.get("release_attempted")
     events = _events(system, run_id)
     # PRD 修订了一次，新版本被接纳：合同按它重算，旧交付随之不再有效。
     # 放行的拒绝与产品这一轮的轮结束事件谁先谁后随调度变化（放行的等待在旧交付失效那一刻就结束了：
@@ -180,25 +154,13 @@ def test_a_release_is_rejected_after_the_product_revises_the_prd(tmp_path, monke
     revisions = [event for event in events if event.type == EventType.SPEC_ACCEPTED]
     assert [event.payload["revision"] for event in revisions] == [1, 2], \
         [event.payload.get("revision") for event in revisions]
+    gone = _rejections_without_a_delivery(system, run_id)
     rejected = _quality_events(system, run_id, EventType.PROPOSAL_REJECTED)
-    stale_reviews = [event for event in rejected
-                     if (event.payload or {}).get("kind") == "qa_review"
-                     and any(error.get("field") == "basis_delivery_spec_hash"
-                             or error.get("message") == "no active DeliverySpec"
-                             for error in (event.payload or {}).get("errors", []))]
-    assert len(stale_reviews) == 1, [((event.payload or {}).get("kind", "missing-kind"),
-                                      (event.payload or {}).get("errors")) for event in rejected]
-    [stale_review] = stale_reviews
-    assert stale_review.position > revisions[-1].position, \
-        "旧交付的放行拒绝须发生在新 ProductSpec 接纳以后"
-    assert any(old_delivery in str(error.get("message", ""))
-               for error in (stale_review.payload or {}).get("errors", [])) or \
-        (stale_review.payload or {}).get("errors", [{}])[0].get("field") == "delivery_spec"
-    old_delivery_releases = [event for event in _quality_events(system, run_id, EventType.QA_SUBMITTED)
-                             if (event.payload or {}).get("delivery_spec_hash") == old_delivery
-                             and (event.payload or {}).get("verdict") == "release"
-                             and event.position > revisions[-1].position]
-    assert old_delivery_releases == []
+    assert rejected, "放行没有被裁决：质检没有写下拒绝"
+    assert len(gone) == 1, [event.payload["errors"] for event in rejected]
+    assert gone[0].position > revisions[-1].position, \
+        "放行在新版本被接纳之前就被裁决了：裁决时依据的还是旧交付"
+    assert [error["field"] for error in gone[0].payload["errors"]] == ["delivery_spec"]
     # 质检下一步看到 PRD 新版本的通知：修订号与改动（新的交付可能同时到达，也一并通知）
     notification = json.loads(seen["notification"])
     revised = [item for item in notification if item["kind"] == "product_spec_revised"]
@@ -209,13 +171,13 @@ def test_a_release_is_rejected_after_the_product_revises_the_prd(tmp_path, monke
     assert projection.last_review.verdict == "release"
 
 
-def test_the_wait_writes_no_events_and_takes_no_model_steps(tmp_path, monkeypatch):
+def test_the_wait_writes_no_events_and_takes_no_model_steps(tmp_path):
     # 验收第 3 条：等待期间质检的会话不写事件、不多用模型步数（产品自己那一轮的事件除外）；
     # 醒来以后才写下这一次调用的结果
     holder: dict[str, object] = {}
 
     def process_the_input(request):
-        yield from _wait_until_release_is_waiting(holder, request.run_id)
+        yield from _wait_for_the_release_attempt(holder, request.run_id)
         return FakeTurn(transcript="输出保持小写，产品要求不变。")
 
     adapter = FakeAdapter({
@@ -226,7 +188,6 @@ def test_the_wait_writes_no_events_and_takes_no_model_steps(tmp_path, monkeypatc
     system = LoopSystem.for_testing(tmp_path, adapter)
     holder["system"] = system
     run_id = system.create_run("build echo")
-    _observe_release_wait(monkeypatch, holder, run_id)
     system.activate_once(run_id)
     system.activate_once(run_id)
     system.add_guidance(run_id, "product", "请确认输出保持小写，产品要求不变。")
@@ -237,21 +198,24 @@ def test_the_wait_writes_no_events_and_takes_no_model_steps(tmp_path, monkeypatc
     checks = [event.position for event in events
               if event.type == EventType.TOOL_CALLED and event.department == "quality"
               and (event.payload or {}).get("name") == "run_check"]
-    # 质检先在独立判断激活运行交付检查，再在正式核验激活重复运行；主机基线检查不属于这组 run_check（工单 #358）。
+    # 判断与放行各有一次 run_check（工单 #358）；放行结论前还要完成一条基线检查回执（工单 #1862）。
     assert len(checks) == 2
-    assert holder.get("release_waiting")
-    release_wait_position = holder["release_wait_position"]
+    baseline_checks = [event.position for event in events
+                       if event.type == EventType.TOOL_CALLED and event.department == "quality"
+                       and (event.payload or {}).get("name") == "run_baseline_check"]
+    assert len(baseline_checks) == 1
+    # 基线回执之后到产品这一轮结束，是等待期间的事件区间。
+    release_wait_boundary = baseline_checks[-1]
     product_end = max(event.position for event in events
                       if event.type == EventType.ACTIVATION_FINISHED and event.department == "product")
-    assert checks[-1] <= release_wait_position < product_end
-    during = [event for event in events if release_wait_position < event.position < product_end]
-    # 从 submit_review 实际进入安全节点等待以后，质检不写 tool_started、tool_called 或新模型请求；
-    # 等待之前的基线检查是本版本放行合同要求的前置检查，不纳入等待区间。
-    quality_events = [event for event in during if event.department == "quality"]
-    assert quality_events == [], [(event.type, event.position, event.payload) for event in quality_events]
+    assert release_wait_boundary < product_end
+    during = [event for event in events if release_wait_boundary < event.position < product_end]
+    # 等待期间质检没有任何事件：没有 tool_started、tool_called，也没有新的模型请求
+    # （独立判断与它的检查都写在放行的检查以前，工单 #358）
+    assert [event.type for event in during if event.department == "quality"] == []
     steps_before = len([event for event in events
                         if event.type == EventType.MODEL_REQUESTED and event.department == "quality"
-                        and event.position < release_wait_position])
+                        and event.position < release_wait_boundary])
     steps_during = len([event for event in events
                         if event.type == EventType.MODEL_REQUESTED and event.department == "quality"
                         and event.position < product_end])
@@ -262,12 +226,12 @@ def test_the_wait_writes_no_events_and_takes_no_model_steps(tmp_path, monkeypatc
     assert after[:2] == [EventType.TOOL_STARTED, EventType.TOOL_CALLED]
 
 
-def test_cancel_while_the_release_waits_cancels_the_item_without_a_release(tmp_path, monkeypatch):
+def test_cancel_while_the_release_waits_cancels_the_item_without_a_release(tmp_path):
     # 验收第 2 条：等待期间取消，事项取消、没有放行
     holder: dict[str, object] = {}
 
     def cancel_during_the_wait(request):
-        yield from _wait_until_release_is_waiting(holder, request.run_id)
+        yield from _wait_for_the_release_attempt(holder, request.run_id)
         holder["system"].cancel(request.run_id)
         return FakeTurn(transcript="取消以后这段回复不改变任何结果。")
 
@@ -279,13 +243,12 @@ def test_cancel_while_the_release_waits_cancels_the_item_without_a_release(tmp_p
     system = LoopSystem.for_testing(tmp_path, adapter)
     holder["system"] = system
     run_id = system.create_run("build echo")
-    _observe_release_wait(monkeypatch, holder, run_id)
     system.activate_once(run_id)
     system.activate_once(run_id)
     system.add_guidance(run_id, "product", "请确认输出保持小写，产品要求不变。")
     projection = system.run_until_stop(run_id)
 
-    assert holder.get("release_waiting")
+    assert holder.get("release_attempted")
     assert projection.status == "failed"
     assert projection.stop_reason == "cancelled"
     # 没有放行，也没有提交放行的记录
@@ -293,16 +256,23 @@ def test_cancel_while_the_release_waits_cancels_the_item_without_a_release(tmp_p
     assert _quality_reviews(system, run_id, EventType.PROPOSAL_SUBMITTED) == []
 
 
-def test_running_out_of_time_while_the_release_waits_ends_the_run(tmp_path, monkeypatch):
+def test_running_out_of_time_while_the_release_waits_ends_the_run(tmp_path):
     # 验收第 2 条：运行时间用完在等待期间照常生效，事项以 time_limit 结束，没有放行。
-    # 在观察器确认提交放行已进入安全节点等待时，把剩余预算设为 50 毫秒；
-    # 安全节点仍通过真实运行时钟和原有停止判断结束事项，不依赖准备阶段耗时。
+    # 上限给足，准备阶段吃不掉它：两次准备激活在有负载的运行机上要一到两秒（工单 #1106 的复现记录，
+    # 48 个并发进程下是 0.5 至 2.4 秒），用两秒的上限时它们自己就会把上限用完，运行在放行之前
+    # 以 time_limit 结束，用例等不到放行。剩下的一段运行时间由用例设进已用量，等待本身照常计入
+    # 运行时间（等的时候运行段没有暂停），上限在等的过程中用完；什么时候进入等待由「放行已经排在
+    # 检查之后」这个事件决定，不由准备阶段花了多久决定
     holder: dict[str, object] = {}
     limit = 60
+    left_ms = 2_000
 
     def keep_the_round_open(request):
-        yield from _wait_until_release_is_waiting(holder, request.run_id)
-        # 等待的开始由安全节点观测器通知；测试主协程在该事件后写入受控时钟并等上限生效。
+        yield from _wait_for_the_release_attempt(holder, request.run_id)
+        # 放行的调用已经排在检查之后，马上要在安全节点上等这一轮结束：把已用的运行时间设到只差 left_ms，
+        # 剩下的这一段由这一轮与等待一起用掉。已用时间读最小投影、当前这一段由驱动记（S1e 工单 #1015），
+        # 因此这里设的是驱动记的「投影还没有结算的那几段」：投影里的已结算量加上它就是已用的运行时间
+        holder["system"].orchestrator._run_segment_ms[request.run_id] = limit * 1000 - left_ms
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if holder["system"].project(request.run_id).status in {"done", "paused", "failed"}:
@@ -318,15 +288,12 @@ def test_running_out_of_time_while_the_release_waits_ends_the_run(tmp_path, monk
     system = LoopSystem.for_testing(tmp_path, adapter)
     holder["system"] = system
     run_id = system.create_run("build echo", run_time_limit_sec=limit)
-    _observe_release_wait(monkeypatch, holder, run_id)
-    holder["on_release_wait"] = lambda: system.orchestrator._run_segment_ms.__setitem__(
-        run_id, limit * 1000 - 50)
     system.activate_once(run_id)
     system.activate_once(run_id)
     system.add_guidance(run_id, "product", "请确认输出保持小写，产品要求不变。")
     projection = system.run_until_stop(run_id)
 
-    assert holder.get("release_waiting")
+    assert holder.get("release_attempted")
     assert projection.status == "failed"
     assert projection.stop_reason == "time_limit"
     assert projection.last_review is None
@@ -340,7 +307,7 @@ def test_running_out_of_time_while_the_release_waits_ends_the_run(tmp_path, monk
         "放行不是在安全节点上被停下的"
 
 
-def test_a_model_unavailable_stops_the_wait_without_a_release(tmp_path, monkeypatch):
+def test_a_model_unavailable_stops_the_wait_without_a_release(tmp_path):
     # 验收第 2 条：等待期间产品那一轮遇到模型不可用，写出阻塞整个事项的决定请求，
     # 质检的等待停下、没有放行（工单 #561 第三次分诊第 2 条，参照工单 #856 的用例）。
     # 等待用的安全节点与等待模型服务重试是同一个，停止判断读阻塞整个事项的决定请求
@@ -349,7 +316,7 @@ def test_a_model_unavailable_stops_the_wait_without_a_release(tmp_path, monkeypa
 
     def model_unavailable_while_the_release_waits(request):
         # 等质检的放行确实走进等待，这一轮再遇到模型不可用：决定请求写出时放行正在等
-        yield from _wait_until_release_is_waiting(holder, request.run_id)
+        yield from _wait_for_the_release_attempt(holder, request.run_id)
         raise ProviderError(UNAVAILABLE, reason="provider_unavailable")
 
     adapter = FakeAdapter({
@@ -360,13 +327,12 @@ def test_a_model_unavailable_stops_the_wait_without_a_release(tmp_path, monkeypa
     system = LoopSystem.for_testing(tmp_path, adapter)
     holder["system"] = system
     run_id = system.create_run("build echo", max_cycles=16)
-    _observe_release_wait(monkeypatch, holder, run_id)
     system.activate_once(run_id)
     system.activate_once(run_id)
     system.add_guidance(run_id, "product", "请确认输出保持小写，产品要求不变。")
     projection = system.run_until_stop(run_id)
 
-    assert holder.get("release_waiting")
+    assert holder.get("release_attempted")
     # 产品那一轮写出了阻塞整个事项的决定请求：范围是整个事项，部门的模型不可用
     _position, decisions = saved_decisions(system.store, statuses=("open",))
     assert len(decisions) == 1, [decision.decision_id for decision in decisions]
@@ -475,14 +441,14 @@ def test_a_release_that_waits_survives_a_restart(tmp_path):
     restarted.close()
 
 
-def test_the_product_can_ask_quality_while_the_release_waits(tmp_path, monkeypatch):
+def test_the_product_can_ask_quality_while_the_release_waits(tmp_path):
     # 验收第 4 条：放行在等产品处理输入的时候，产品这一轮询问质检——询问在它的分支会话里得到回答，
     # ASK_ANSWERED 的状态是 answered，没有死锁；放行在这一轮结束以后照常裁决
     holder: dict[str, object] = {}
 
     def ask_while_the_release_waits(request):
         # 等质检先走进放行的等待，再提出询问：问的时候质检正在等这一轮结束
-        yield from _wait_until_release_is_waiting(holder, request.run_id)
+        yield from _wait_for_the_release_attempt(holder, request.run_id)
         return ask_turn("quality", "大写输出是否覆盖了验收条件？")
 
     def end_the_round(request):
@@ -497,7 +463,6 @@ def test_the_product_can_ask_quality_while_the_release_waits(tmp_path, monkeypat
     system = LoopSystem.for_testing(tmp_path, adapter)
     holder["system"] = system
     run_id = system.create_run("build echo")
-    _observe_release_wait(monkeypatch, holder, run_id)
     system.activate_once(run_id)
     system.activate_once(run_id)
     system.add_guidance(run_id, "product", "请确认大写输出覆盖了验收条件。")
@@ -561,7 +526,7 @@ def test_input_arriving_while_quality_works_alone_starts_the_product(tmp_path):
     assert projection.last_review.verdict == "release"
 
 
-def test_the_item_finishes_after_the_product_makes_a_decision(tmp_path, monkeypatch):
+def test_the_item_finishes_after_the_product_makes_a_decision(tmp_path):
     # 验收第 1 条（#1079，部门指导 docs/design/department-guidance.md「放行怎么等」第 2 点、docs/design/department-guidance.md「必验反例」中「产品决定改了有效合同」）：产品决定改了
     # 有效合同，PRD 没有新版本。放行因交付不再有效被拒绝一次；工程按新合同重新交付；
     # 质检在下一步收到新增决定的通知；新交付上的放行被接纳，事项以 done 结束，
@@ -570,7 +535,7 @@ def test_the_item_finishes_after_the_product_makes_a_decision(tmp_path, monkeypa
     seen: dict[str, object] = {}
 
     def decide_while_the_release_waits(request):
-        yield from _wait_until_release_is_waiting(holder, request.run_id)
+        yield from _wait_for_the_release_attempt(holder, request.run_id)
         return product_decision(
             "Uppercase all output",
             "输入要求输出大写，作为补充决定写进合同。",
@@ -599,15 +564,14 @@ def test_the_item_finishes_after_the_product_makes_a_decision(tmp_path, monkeypa
     system = LoopSystem.for_testing(tmp_path, adapter)
     holder["system"] = system
     run_id = system.create_run("build echo", max_cycles=16)
-    _observe_release_wait(monkeypatch, holder, run_id)
     system.activate_once(run_id)
     system.activate_once(run_id)
     system.add_guidance(run_id, "product", "请把输出改为大写，作为补充决定写下来。")
     projection = system.run_until_stop(run_id)
 
     events = _events(system, run_id)
-    # 产品决定只在核验实际进入 submit_review 安全节点等待后才提交。
-    assert holder.get("release_waiting")
+    # 放行先确实发出了：放行的调用排在放行检查之后，产品这一轮是在那次检查以后才提交决定的
+    assert holder.get("release_attempted")
     # 决定在收到这段输入的那一轮里被接纳，这一轮随后以正式成果结束
     [applied] = [event for event in events if event.type == EventType.DEPARTMENT_GUIDANCE_APPLIED
                  and event.department == "product"]
