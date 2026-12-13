@@ -9,6 +9,8 @@
 
 ---
 
+gpt-6.2-sol / 2026-12-11 15:40 / 在范畴论控制论研究记录中新增非规范性的来源映射权限草案，明确遗漏、歧义、证据不足的候选路由和待用户裁定的多核验接纳范围 / 让 #1841 的设计决定可按公开反例审阅，避免研究草案改变现行放行语义
+
 claude-opus-5-5（子架构师） / 2026-11-09 00:55 / v20 定型：`docs/prototypes/v20/` 去掉残留的旧页面、路由与旧对话框，修草稿、折叠行、收件人与停止确认；`docs/prototypes/CHANGELOG.md` v20 两节写回设计说明，补原 v15 十三条的去向。`docs/design/project-organization.md` 4.5、4.8、4.13、4.14、4.15 写进试出来的摆法、用词与交互；`docs/design/app-and-interface.md`、`docs/design/visualization.md` 引用改成 v20，查询名改成 `organization.draft`；`docs/design/department-loop.md`、`docs/design/existing-project-onboarding.md` 与 `docs/requirements/web-game-frontend.md`、`request-observability.md`、`game-world-three-spaces.md` 的页面位置按内容去向表改 / 用户要趁 v20 定型把界面的任务清理干净，设计一次改完
 
 claude-opus-5-5（子架构师） / 2026-11-09 00:36 / `docs/prototypes/v20/` 补事项面板、全部事项、设置页「模型请求与用量」、首页关键事实，`walkthrough.md` 与 `docs/prototypes/CHANGELOG.md` 同步；`docs/design/app-and-interface.md` 写明只有一个职能的事项跳到循环图 / 内容去向表定的位置要能看到
