@@ -46,6 +46,7 @@ from harness.tests.provider_replies import (
     reply_index,
     request_department,
 )
+from harness.tests.signals import SignallingAdapter
 
 
 CHECKS = {"smoke": {"command": python_snippet("print('smoke ok')")}}
@@ -610,10 +611,36 @@ def _request_time_unavailable_script() -> dict[str, list[Any]]:
     }
 
 
+def _request_time_unavailable_run(data_dir):
+    # 工程的失败请求等一个已提交事件，再进入待恢复，保证质检先完成预测性探索。
+    # 环境 I/O 移出事件循环后，出现了工程先暂停事项、质检尚未提交 submit_review 的竞态。
+    # 本场景核对的是质检无交付的结论被拒绝后，工程请求失败并恢复执行的路径。
+    signal = "quality_initial_review_rejected"
+    adapter = SignallingAdapter(_request_time_unavailable_script(),
+                                waits={("engineering", 0): signal})
+    system = LoopSystem.for_testing(data_dir, adapter)
+    adapter.watch(system, lambda event: adapter.signals.fire(signal)
+                   if event.type == EventType.PROPOSAL_REJECTED and event.department == "quality" else None)
+    return system, adapter, system.create_run("build an echo CLI")
+
+
+def _assert_request_time_unavailable_order(system, adapter, run_id):
+    assert not adapter.wait_failures, adapter.wait_failures
+    events = system.store.list_events(run_id)
+    [quality_rejection] = [event for event in events
+                           if event.type == EventType.PROPOSAL_REJECTED and event.department == "quality"]
+    [provider_failure] = [event for event in events
+                          if event.type == EventType.MODEL_ATTEMPT_FAILED and event.department == "engineering"]
+    [decision_request] = [event for event in events if event.type == EventType.DECISION_REQUESTED]
+    assert quality_rejection.position < decision_request.position
+    assert provider_failure.position < decision_request.position
+
+
 def request_time_unavailable(data_dir):
-    system, _, run_id = _system(data_dir, _request_time_unavailable_script())
+    system, adapter, run_id = _request_time_unavailable_run(data_dir)
     blocked = system.run_until_stop(run_id)
     assert blocked.status == "running"
+    _assert_request_time_unavailable_order(system, adapter, run_id)
     assert blocked.product_spec is not None
     # 不可用的请求来自工程：决定请求写明提出它的部门（不依赖部门激活的先后，工单 #557）
     _position, open_decisions = saved_decisions(system.store, statuses=("open",))
@@ -624,9 +651,10 @@ def request_time_unavailable(data_dir):
 
 
 def request_time_unavailable_stop(data_dir):
-    system, _, run_id = _system(data_dir, _request_time_unavailable_script())
+    system, adapter, run_id = _request_time_unavailable_run(data_dir)
     blocked = system.run_until_stop(run_id)
     assert blocked.status == "running"
+    _assert_request_time_unavailable_order(system, adapter, run_id)
     _answer_open_decision(system, "stop")
     finished = system.run_until_stop(run_id)
     assert (finished.status, finished.stop_reason) == ("failed", "cancelled")
@@ -636,9 +664,10 @@ def request_time_unavailable_stop(data_dir):
 
 
 def request_time_unavailable_cancel(data_dir):
-    system, _, run_id = _system(data_dir, _request_time_unavailable_script())
+    system, adapter, run_id = _request_time_unavailable_run(data_dir)
     blocked = system.run_until_stop(run_id)
     assert blocked.status == "running"
+    _assert_request_time_unavailable_order(system, adapter, run_id)
     _position, decisions = saved_decisions(system.store, statuses=("open",))
     assert len(decisions) == 1
     cancelled = system.cancel(run_id)

@@ -231,6 +231,18 @@ def _part(body: dict[str, Any], name: str) -> str | None:
     value = content.split(marker, 1)[1]
     return value.split("\n\n[", 1)[0]
 
+def _is_responses_compaction_request(body: dict[str, Any]) -> bool:
+    items = body.get("input")
+    return (
+        body.get("tools") == []
+        and isinstance(items, list)
+        and bool(items)
+        and isinstance(items[0], dict)
+        and isinstance(items[0].get("content"), str)
+        and items[0]["content"].startswith(
+            "This request is a summarization task, not a department work turn.")
+    )
+
 def _department(body: dict[str, Any]) -> str:
     raw = _part(body, "binding_refs")
     assert raw is not None
@@ -324,6 +336,13 @@ def test_http_provider_bindings_route_full_ask_and_engineering_rework(tmp_path, 
 
         # 质检在交付到达以前有一轮预测性探索（工单 #557）：这一轮没有交付可以核验，提交的结论被拒绝；
         # 交付到达以后质检核验，第一份交付给出缺陷记录，返工以后的交付放行
+        if _is_responses_compaction_request(body):
+            return _stream(
+                [_message(f"a-quality-compact-{counts[department]}", "Quality history summarized.")],
+                response_id=f"a-quality-compact-{counts[department]}",
+                model="a-quality-actual",
+            )
+        assert body.get("tools"), "non-compaction quality requests must declare work tools"
         basis = _material_hash(body, "current_delivery_spec", "content_hash")
         if basis is None:
             payload = review("release", "按 PRD 起草了测试用例；还没有交付可以核验")
@@ -357,6 +376,7 @@ def test_http_provider_bindings_route_full_ask_and_engineering_rework(tmp_path, 
                     "run_check",
                     {"name": "smoke", "command": f"\"{sys.executable.replace(chr(92), '/')}\" -c \"print('quality')\""},
                 ),
+                _call(f"quality-baseline-{counts[department]}", "run_baseline_check", {"name": "smoke"}),
                 _call(f"quality-judgement-{counts[department]}", "submit_independent_judgement", judgement_payload),
             ], response_id=f"a-quality-judgement-{counts[department]}", model="a-quality-actual")
         quality["judged"] = False
@@ -367,6 +387,7 @@ def test_http_provider_bindings_route_full_ask_and_engineering_rework(tmp_path, 
                 "run_check",
                 {"name": "smoke", "command": f"\"{sys.executable.replace(chr(92), '/')}\" -c \"print('quality')\""},
             ),
+            _call(f"quality-review-baseline-{counts[department]}", "run_baseline_check", {"name": "smoke"}),
             _call(f"quality-review-{counts[department]}", "submit_review", payload),
         ], response_id=f"a-quality-{counts[department]}", model="a-quality-actual")
 
@@ -424,6 +445,11 @@ def test_http_provider_bindings_route_full_ask_and_engineering_rework(tmp_path, 
         assert set(departments_a) == {"product", "quality"}
         assert {_department(item["body"]) for item in captures_b} == {"engineering"}
         assert all(item["authorization"] == "Bearer provider-a-key-v1" for item in captures_a)
+        quality_requests = [item["body"] for item in captures_a if _department(item["body"]) == "quality"]
+        tool_less_quality = [body for body in quality_requests if body.get("tools") == []]
+        assert all(_is_responses_compaction_request(body) for body in tool_less_quality)
+        assert all(_is_responses_compaction_request(body) or body.get("tools")
+                   for body in quality_requests)
         assert all(item["authorization"] == "Bearer provider-b-key-v1" for item in captures_b)
         for item in captures_a:
             department = _department(item["body"])
@@ -749,6 +775,13 @@ def test_mixed_protocol_task_keeps_work_compaction_retry_and_session_with_each_d
 
     def quality(body: dict[str, Any], count: int) -> _Reply:
         assert body["model"] == "q-model"
+        if _is_responses_compaction_request(body):
+            return _stream(
+                [_message(f"q-compact-{count}", "Quality history summarized.")],
+                response_id=f"q-compact-{count}",
+                model="q-model-actual",
+            )
+        assert body.get("tools"), "non-compaction quality requests must declare work tools"
         basis = _material_hash(body, "current_delivery_spec", "content_hash")
         if basis is None:
             # 预测性探索（工单 #557）：还没有交付，提交的结论被拒绝，这一轮结束
@@ -770,11 +803,13 @@ def test_mixed_protocol_task_keeps_work_compaction_retry_and_session_with_each_d
             return _stream([
                 _call("quality-check", "run_check",
                       {"name": "smoke", "command": f"\"{sys.executable.replace(chr(92), '/')}\" -c \"print('quality')\""}),
+                _call("quality-baseline", "run_baseline_check", {"name": "smoke"}),
                 _call("quality-judgement", "submit_independent_judgement", judgement_payload),
             ], response_id=f"q-judgement-{count}", model="q-model-actual")
         return _stream([
             _call("quality-review-check", "run_check",
                   {"name": "smoke", "command": f"\"{sys.executable.replace(chr(92), '/')}\" -c \"print('quality')\""}),
+            _call("quality-review-baseline", "run_baseline_check", {"name": "smoke"}),
             _call("quality-review", "submit_review", payload),
         ], response_id=f"q-review-{count}", model="q-model-actual")
 
