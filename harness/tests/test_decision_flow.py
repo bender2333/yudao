@@ -363,12 +363,11 @@ def _wait_and_answer(
     answers: dict[str, str] | None = None,
     note: str | None = None,
     hold_event: Any = None,
-) -> list[str]:
+) -> None:
     # 订阅 DECISIONS 事件：一旦目标轮次的 role_choice 提交即触发回答，不靠睡眠碰运气
     import threading
     from harness.projection import saved_decisions
 
-    answered_ids: list[str] = []
     lock = threading.Lock()
 
     def on_events(events: list[Any]) -> None:
@@ -396,12 +395,10 @@ def _wait_and_answer(
                         command=_command(option, dec.version),
                         answers=answers,
                     )
-                    answered_ids.append(dec.decision_id)
 
             threading.Thread(target=respond, daemon=True).start()
 
     system.store.subscribe(on_events)
-    return answered_ids
 
 
 def test_ask_user_validation_bounds_zero_limit_branch_and_new_input_version(tmp_path):
@@ -475,13 +472,18 @@ def test_ask_user_validation_bounds_zero_limit_branch_and_new_input_version(tmp_
         system.set_parameter("ask_user.max_rounds_per_input", 1, reason="限轮数", modified_by="user:test")
 
         run_id = system.create_run("边界校验与新输入起算")
-        answered = _wait_and_answer(system, run_id, expected_round=1, option="recommended")
+        _wait_and_answer(system, run_id, expected_round=1, option="recommended")
         system.activate_once(run_id)
 
-        role_reqs = [e for e in system.store.list_events(run_id)
-                     if e.type == EventType.DECISION_REQUESTED and (e.payload or {}).get("kind") == "role_choice"]
+        events = system.store.list_events(run_id)
+        role_reqs = [event for event in events
+                     if event.type == EventType.DECISION_REQUESTED
+                     and (event.payload or {}).get("kind") == "role_choice"]
         assert len(role_reqs) == 1
-        assert len(answered) == 1
+        role_answers = [event for event in events
+                        if event.type == EventType.DECISION_ANSWERED
+                        and (event.payload or {}).get("decision_id") == role_reqs[0].event_id]
+        assert len(role_answers) == 1
 
         calls = _called_results(system, run_id, "ask_user")
         assert [c["ok"] for c in calls] == [False, False, False, True, False]
@@ -530,7 +532,7 @@ def test_ask_user_validation_bounds_zero_limit_branch_and_new_input_version(tmp_
             basis=work_basis(system.project(run_id), "product"), provider="fake",
         )
         main_round = RoundWork(main_scope, None, ThreadEvent(), None, None)
-        answered_v2 = _wait_and_answer(
+        _wait_and_answer(
             system, run_id, expected_round=1, expected_input_version=2, option="recommended")
         v2_ok, v2_out, v2_err, v2_stopped = asyncio.run(
             system.orchestrator._execute_ask_user(main_round, "call-v2-r1", {"questions": [q3]})
@@ -538,7 +540,16 @@ def test_ask_user_validation_bounds_zero_limit_branch_and_new_input_version(tmp_
         assert (v2_ok, v2_err, v2_stopped) == (True, None, False)
         assert v2_out["input_version"] == 2
         assert v2_out["round"] == 1
-        assert len(answered_v2) == 1
+        events = system.store.list_events(run_id)
+        [v2_request] = [event for event in events
+                        if event.type == EventType.DECISION_REQUESTED
+                        and (event.payload or {}).get("kind") == "role_choice"
+                        and (event.payload or {}).get("input_version") == 2
+                        and (event.payload or {}).get("round") == 1]
+        v2_answers = [event for event in events
+                      if event.type == EventType.DECISION_ANSWERED
+                      and (event.payload or {}).get("decision_id") == v2_request.event_id]
+        assert len(v2_answers) == 1
     finally:
         system.close()
 
