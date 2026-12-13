@@ -7,13 +7,16 @@ import json
 import shutil
 import sys
 from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 
 from harness import watched_outputs
 from harness.adapters.fake import FakeAdapter, FakeTurn, prompt_part
+from harness.feedback import Feedback, FeedbackPhase, ReviewSignal, Signal
 from harness.app.application import Application
 from harness.app.home import AwayReportRequest
 from harness.app.project_queries import ProjectFlow, ProjectOverview
+from harness.feedback import Feedback, FeedbackPhase, ReviewSignal, Signal
 from harness.definitions import (
     DEFAULT_FORM, DEFINITIONS_DIR, load_definitions,
 )
@@ -231,3 +234,32 @@ def test_a_second_verifier_starts_with_its_own_check_materials(tmp_path):
         assert result.canonical_state() == replayed.canonical_state()
     finally:
         system.close()
+
+
+def test_versioned_verifier_feedback_is_an_order_independent_join():
+    # R3：多核验反馈是按核验角色分坐标的有限 join 半格；输入顺序、分批组合和重复观测不改变结论。
+    base = Feedback.for_outcome("delivery-v2", ("quality", INSPECTOR))
+    reports = (
+        ReviewSignal("quality", "delivery-v2", Signal.RELEASE),
+        ReviewSignal(INSPECTOR, "delivery-v2", Signal.CANNOT_VERIFY),
+        ReviewSignal(INSPECTOR, "delivery-v2", Signal.REWORK),
+        ReviewSignal("quality", "delivery-v1", Signal.REWORK),
+        ReviewSignal("unlisted-reviewer", "delivery-v2", Signal.REWORK),
+    )
+
+    outcomes = {base.observe(order) for order in permutations(reports)}
+    assert len(outcomes) == 1
+    combined = outcomes.pop()
+    assert combined.ports == (("quality", Signal.RELEASE), (INSPECTOR, Signal.REWORK))
+    assert combined.phase is FeedbackPhase.REWORK
+    assert combined.pending == frozenset()
+
+    left_grouped = base.observe(reports[:2]).observe(reports[2:])
+    right_grouped = base.observe((*reports[:2], *reports[2:]))
+    duplicated = base.observe((*reports, *reports))
+    assert left_grouped == right_grouped == duplicated == combined
+
+    pending = Feedback.for_outcome("delivery-v3", ("quality", INSPECTOR))
+    assert pending.phase is FeedbackPhase.VERIFYING
+    assert pending.pending == frozenset({"quality", INSPECTOR})
+    assert Feedback.for_outcome("direct-v1", ()).phase is FeedbackPhase.OPEN_LOOP
