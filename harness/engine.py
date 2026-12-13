@@ -45,7 +45,7 @@ from .environment import LocalEnvironment, qa_tests_digest
 from .event_store import run_stream
 from . import execution_contract
 from .execution_contract import ActivationScope, Judgment, RoundRequest, RoundResult, SafeNode, StepLimits
-from .write_path import Transaction, WritePath
+from .write_path import NewEvent, Transaction, WritePath
 from .models import (PRD_REVISION_FIELDS, TERMINAL_STATUSES, ArtifactRef, DepartmentPrompt, Event, EventType,
                      RunProjection, TrialCase, json_dumps, new_id)
 from .public_tree import IgnoreRulesUndecidable, UnrepresentableWorkspace
@@ -54,6 +54,7 @@ from .providers.call import ModelResponse
 from .providers.resolve import (CALL_TARGET_FIELDS, CALL_TARGET_REQUIRED_STRINGS, decision_call_target,
                                  event_call_target)
 from .recording import StepRecorder
+from .recovery import FILE_ACTION_TOOLS, file_action_comparisons
 from .redact import call_arguments
 from .tools import (in_force, proposal_kind, proposal_kinds, tool_action, tool_cancellable, tool_kind,
                     tool_verification, writes_check_materials)
@@ -803,39 +804,123 @@ class StepDriver:
         return await self._ask_user(call_id, args)
 
     async def _continue_unexecuted_calls(self) -> None:
-        # 工单 #17（恢复契约 docs/design/recovery-contract-and-fault-matrix.md「动作分类与处置」、「角色任务的恢复」）：上一次激活的完整模型响应里，有 Function Call 既没有 tool_started，
-        # 也没有 tool_called 或 tool_skipped——进程在把整个响应执行完之前退出。这里补执行这些动作，
-        # 每个都照常经过工具许可与执行环境，写好 tool_called；不重新调用模型，也不整批重发已经执行过的动作
-        calls, request = self._unexecuted_calls()
+        # 工单 #17：无 tool_started 的调用照模型响应补执行；已有 tool_started 但无结果的调用
+        # 作为未知结果交还原会话，并写 ACTION_VERIFIED 使原始 function_call 有匹配输出。
+        calls, started, request = self._unexecuted_calls()
+        if request is None:
+            return
+        for event in started:
+            if not self._proceed().proceed:
+                return
+            self._verify_interrupted_action(event)
         for call in calls:
             if not self._proceed().proceed:
                 return
             if await self._execute_call(request, call):
                 return
 
-    def _unexecuted_calls(self) -> tuple[list[dict[str, Any]], _RecoveredCall | None]:
-        # 最近一次进入历史的完整模型响应里，没有得到处置的工具调用。每一条 MODEL_MESSAGE 事件保存响应中的一个
-        # 输出条目（function_call / message），同一次响应的事件共享（激活、步骤）：按这一组收集，再排除已经
-        # 处置的（tool_started/tool_called/tool_skipped）。压缩请求的回答不是工作响应，跳过
-        # 收集范围是这次激活自己的会话（工单 #473）：主线会话与分支会话是两条会话，
-        # 分支不接手主线没有处置完的调用，同一个部门的两个会话各管各的
+    def _verify_interrupted_action(self, started: Event) -> None:
+        # 暂停后继续同一 run 时，启动记录可能来自更早的激活。文件动作先按恢复合同比较
+        # tool_started 的原始快照、参数与当前会话工作区；其他结果未知的动作交还原会话。
+        payload = started.payload or {}
+        identity = str(payload.get("id") or "")
+        if not identity:
+            return
+        comparison = None
+        if payload.get("name") in FILE_ACTION_TOOLS:
+            try:
+                tree = self._environment.query(FactsQuery(tree=True)).tree
+            except UnrepresentableWorkspace:
+                tree = None
+            if tree is not None:
+                comparison = file_action_comparisons(
+                    [started], artifacts=self._artifacts, run_id=self._scope.run_id,
+                    current_entries=list(zip(tree.files, tree.hashes)),
+                ).get(identity)
+        verdict = None if comparison is None else comparison.get("verdict")
+        if verdict == "completed":
+            ok = True
+            error = None
+            output = {"resolved": "auto_verify", "verification": comparison}
+            resolution = "auto_verify"
+        else:
+            ok = False
+            output = None
+            error = ("执行被中断，核实确认没有发生" if verdict == "not_happened"
+                     else "执行被中断，结果未知，由模型检查以后决定是否重新执行；没有收到输出")
+            resolution = "handed_back"
+        input_item = {
+            "type": "function_call_output",
+            "call_id": identity,
+            "output": json_dumps({"ok": ok, "output": output, "error": error}),
+        }
+        recovered = {
+            "id": identity,
+            "name": str(payload.get("name") or ""),
+            "step_id": payload.get("step_id"),
+            "activation_id": payload.get("activation_id"),
+            "purpose": payload.get("purpose", "work"),
+            "input_item": input_item,
+            "ok": ok,
+            "error": error,
+            "resolution": resolution,
+        }
+        if comparison is not None:
+            recovered["verification"] = comparison
+
+        def record(transaction: Transaction) -> None:
+            if transaction.projection.status != "running":
+                return
+            for event in transaction.events():
+                if event.type not in (EventType.TOOL_CALLED, EventType.TOOL_SKIPPED, EventType.ACTION_VERIFIED):
+                    continue
+                existing = event.payload or {}
+                if (event.session_id == started.session_id
+                        and str(existing.get("activation_id") or "")
+                        == str(payload.get("activation_id") or "")
+                        and existing.get("step_id") == payload.get("step_id")
+                        and str(existing.get("id") or "") == identity):
+                    return
+            transaction.append(NewEvent(
+                EventType.ACTION_VERIFIED,
+                actor="system",
+                department=started.department,
+                state_before=transaction.projection.status,
+                state_after=transaction.projection.status,
+                parent_event_id=started.event_id,
+                session_id=started.session_id,
+                payload=recovered,
+            ))
+
+        self._transact(record)
+
+    def _unexecuted_calls(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[Event], _RecoveredCall | None]:
+        # 最近一次进入历史的完整模型响应里，按（激活、步骤、调用编号）区分三种状态：
+        # 已完成/已核实、已开始但结果未知、尚未开始。压缩请求的回答不属于工作响应。
+        # 收集范围只限这次激活自己的会话（工单 #473）。
         events = self._writes.read(self._stream).events()
+        # tool result 与模型响应通过调用编号配对。未完成 start 另保存其事件对象，以便
+        # 核实记录继承真正启动动作的 activation/step（它可能是之前继续时的新激活）。
         dispositioned: set[str] = set()
+        started_calls: dict[str, Event] = {}
         responses: dict[tuple[str, int], list[Any]] = {}
         order: list[tuple[str, int]] = []
+
         for event in events:
             payload = event.payload or {}
             if event.session_id != self._scope.session_id or payload.get("purpose") == "compaction":
                 continue
             if event.type in (EventType.TOOL_CALLED, EventType.TOOL_SKIPPED, EventType.ACTION_VERIFIED):
-                identity = payload.get("id")
+                identity = str(payload.get("id") or "")
                 if identity:
-                    dispositioned.add(str(identity))
+                    dispositioned.add(identity)
             elif event.type == EventType.TOOL_STARTED:
                 if payload.get("name") not in ("ask", "ask_user"):
-                    identity = payload.get("id")
+                    identity = str(payload.get("id") or "")
                     if identity:
-                        dispositioned.add(str(identity))
+                        started_calls[identity] = event
             elif event.type == EventType.MODEL_MESSAGE and payload.get("message_ref"):
                 key = (str(payload.get("activation_id") or ""), int(payload.get("step_id") or 0))
                 if key not in responses:
@@ -843,23 +928,30 @@ class StepDriver:
                     order.append(key)
                 responses[key].append(event)
         if not order:
-            return [], None
+            return [], [], None
+
         key = order[-1]
         group = responses[key]
         pending: list[dict[str, Any]] = []
+        interrupted: list[Event] = []
         for event in group:
             ref = ArtifactRef(**event.payload["message_ref"])
             item = json.loads(self._artifacts.get_for_run(self._scope.run_id, ref))
             if not isinstance(item, dict) or item.get("type") != "function_call":
                 continue
             identity = str(item.get("call_id") or item.get("id") or "")
-            if identity and identity not in dispositioned:
+            if not identity or identity in dispositioned:
+                continue
+            started_event = started_calls.get(identity)
+            if started_event is not None:
+                interrupted.append(started_event)
+            else:
                 pending.append({"id": identity, "name": str(item.get("name") or ""),
                                 "arguments": item.get("arguments")})
-        if not pending:
-            return [], None
+        if not pending and not interrupted:
+            return [], [], None
         payload = group[0].payload
-        return pending, _RecoveredCall(
+        return pending, interrupted, _RecoveredCall(
             run_id=self._scope.run_id, department=self._scope.department, session_id=self._scope.session_id,
             activation_id=self._scope.activation_id, step_id=int(payload.get("step_id") or 0),
             context_event_id=payload.get("context_event_id"),

@@ -29,7 +29,9 @@ from harness.proposals import (
 )
 from harness.providers.call import ModelResponse, ModelStreamEvent
 from harness.runtime import LoopSystem
-from harness.tests.helpers import guidance_reply, python_snippet, quality_turns
+from harness.tests import process_kill as killed
+from harness.tests.helpers import (department_history, guidance_reply, python_command, python_snippet,
+                                   quality_turns)
 from harness.tests.signals import Signals, SignallingAdapter
 
 CHECKS = {"smoke": {"command": python_snippet("print('smoke ok')")}}
@@ -95,26 +97,53 @@ def _position(events: list, event_type: str, department: str, *, name: str | Non
 
 
 def test_engineering_and_quality_work_at_the_same_time(tmp_path: Path) -> None:
-    # 交付到达以后质检交独立判断、核验并放行；工程写入与质检起草测试用例的事件交错出现
-    adapter = FakeAdapter({
-        "product": [product_spec()],
-        "engineering": [delivery_turn(files={"src/echo.py": ECHO}, checks=CHECKS)],
-        "quality": [_explore(), judgement_turn(checks=CHECKS), _release()],
+    # 事件信号固定工程先写、质检完成预测性探索、工程再交付；三步之间没有调度时长假设
+    signals = Signals({
+        "engineering_write": "工程的 write_file 已记入事件",
+        "quality_exploration_submitted": "质检的预测性探索已提交",
+        "delivery_accepted": "工程的交付已接纳",
     })
+
+    def committed(event: Event) -> None:
+        payload = event.payload or {}
+        if event.type == EventType.TOOL_CALLED and payload.get("name") == "write_file":
+            if event.department == "engineering":
+                signals.fire("engineering_write")
+        elif event.type == EventType.TOOL_CALLED and event.department == "quality" \
+                and payload.get("name") == "submit_review":
+            signals.fire("quality_exploration_submitted")
+        elif event.type == EventType.DELIVERY_ACCEPTED and event.department == "engineering":
+            signals.fire("delivery_accepted")
+
+    adapter = SignallingAdapter({
+        "product": [product_spec()],
+        "engineering": [
+            FakeTurn(writes={"src/echo.py": ECHO}),
+            delivery_turn(files={"src/echo.py": ECHO}, checks=CHECKS),
+        ],
+        "quality": [_explore(), judgement_turn(checks=CHECKS), _release()],
+    }, waits={
+        ("quality", 0): "engineering_write",
+        ("engineering", 1): "quality_exploration_submitted",
+        ("quality", 1): "delivery_accepted",
+    }, signals=signals)
     system = LoopSystem.for_testing(tmp_path, adapter)
+    adapter.watch(system, committed)
     run_id = system.create_run("build an echo CLI")
     projection = system.run_until_stop(run_id)
+    assert not adapter.wait_failures, adapter.wait_failures
     assert projection.status == "done"
 
     events = _events(system, run_id)
     sessions = {event.session_id for event in events if event.type == EventType.DEPARTMENT_ACTIVATED}
     # 三个部门各有一个会话
     assert len(sessions) == 3
-    # 质检的预测性探索与工程的写入交错：质检写测试材料在工程写文件之后、工程提交交付之前
+    # 质检预测性探索发生在工程写入以后、交付以前
     engineering_write = _position(events, EventType.TOOL_CALLED, "engineering", name="write_file")
     quality_write = _position(events, EventType.TOOL_CALLED, "quality", name="write_file")
+    quality_exploration = _position(events, EventType.TOOL_CALLED, "quality", name="submit_review")
     delivery = _position(events, EventType.DELIVERY_ACCEPTED, "engineering")
-    assert engineering_write < quality_write < delivery
+    assert engineering_write < quality_write < quality_exploration < delivery
     # 交付到达以后质检开始新一轮工作：质检有三个激活（预测性探索、独立判断与核验；工单 #358）
     quality_activations = [event for event in events
                             if event.type == EventType.DEPARTMENT_ACTIVATED and event.department == "quality"]
@@ -123,71 +152,124 @@ def test_engineering_and_quality_work_at_the_same_time(tmp_path: Path) -> None:
     assert [event.type for event in events if event.type == EventType.QA_SUBMITTED]
     assert projection.stop_reason == "released"
 
+def test_pause_and_continue_recovers_pending_calls_after_an_action_starts(tmp_path: Path) -> None:
+    # 真实 bash 写入 run 工作区标记后等 release 文件；工程由质检 TOOL_STARTED 事件放行，
+    # 连续四次纯文字触发 RUN_PAUSED，父进程确认 started、文件内容和 pause 后才杀进程。
+    signals = tmp_path / "signals"
+    signals.mkdir()
+    code = (
+        "import os,pathlib,sys,time; "
+        "signals=pathlib.Path(sys.argv[1]); "
+        "workspace=pathlib.Path(os.environ['YUDAO_TEST_RUN_WORKSPACE']); "
+        "(signals/'started').write_text('running'); "
+        "(signals/'child.pid').write_text(str(os.getpid())); "
+        "(workspace/'quality-marker.txt').write_text('ready'); "
+        "(signals/'quality-ready').write_text('ready'); "
+        "[time.sleep(0.05) for _ in iter(lambda: not (signals/'release').exists(), False)]"
+    )
+    bash = python_command("-c", f'"{code}"', f'"{signals.as_posix()}"')
+    script = {
+        "__event_signals__": {
+            "stream_gap_sec": 0.01,
+            "departments": {
+                "product": [{"proposal": product_spec()}],
+                "engineering": [
+                    {"wait_for_file": str(signals / "quality-ready"), "transcript": "我先想想。"},
+                    *[{"transcript": "我先想想。"} for _ in range(3)],
+                ],
+                "quality": [{"output": [
+                    _call("quality-bash", "bash", {"command": bash}),
+                    _call("quality-list", "list_files", {}),
+                    _call("quality-submit", "submit_review",
+                          review("release", "checks passed on the current snapshot")),
+                ]}],
+            },
+            "waits": [{"department": "engineering", "call": 0,
+                       "signal": "quality_action_started"}],
+            "events": [{"signal": "quality_action_started", "type": EventType.TOOL_STARTED,
+                        "department": "quality", "name": "bash",
+                        "description": "质检的真实 bash 动作已经开始"}],
+        }
+    }
+    tail = {
+        "engineering": [delivery_turn(files={"src/echo.py": ECHO}, checks=CHECKS)],
+        "quality": [{"proposal": {"kind": "quality_auto"}}],
+    }
+    with killed.interrupted(data_dir=tmp_path / "data", script=script, tail=tail,
+                            started=signals / "started",
+                            await_workspace_file=("quality-marker.txt", "ready"),
+                            hold_after=EventType.RUN_PAUSED) as run:
+        assert (signals / "started").read_text(encoding="utf-8") == "running"
+        assert (signals / "quality-ready").read_text(encoding="utf-8") == "ready"
+        assert (signals / "child.pid").is_file()
+        assert not (signals / "release").exists(), "real bash must remain blocked until process_kill terminates it"
+        workspace_marker = tmp_path / "data" / "workspaces" / run.run_id / "quality-marker.txt"
+        assert workspace_marker.read_text(encoding="utf-8") == "ready"
+        before = run.before_events
+        bash_started = next(event for event in before
+                            if event.type == EventType.TOOL_STARTED and event.department == "quality"
+                            and (event.payload or {}).get("id") == "quality-bash")
+        paused = next(event for event in before if event.type == EventType.RUN_PAUSED)
+        assert bash_started.position < paused.position
+        engineering_messages = [event for event in before
+                                if event.type == EventType.MODEL_MESSAGE
+                                and event.department == "engineering"
+                                and event.position < paused.position]
+        assert len(engineering_messages) == 4, f"预期暂停前工程有四次纯文字回答：{len(engineering_messages)}"
+        assert not [event for event in before if event.type == EventType.TOOL_STARTED
+                    and event.department == "engineering" and event.position < paused.position], \
+            "四次工程回答应均为纯文字，不应启动工具"
+        assert not any(event.type in (EventType.TOOL_CALLED, EventType.TOOL_SKIPPED,
+                                      EventType.ACTION_VERIFIED)
+                       and (event.payload or {}).get("id") == "quality-bash" for event in before), \
+            "暂停时质检 bash 已开始，但真实工具回执尚未提交"
+        assert not [event for event in before if event.type == EventType.TOOL_STARTED
+                    and (event.payload or {}).get("id") in {"quality-list", "quality-submit"}], \
+            "完整模型响应里的两个后续调用仍未开始"
+        assert not [event for event in run.after.store.list_events(run.run_id)
+                    if event.type == EventType.ACTION_VERIFIED
+                    and (event.payload or {}).get("id") == "quality-bash"], \
+            "run 仍等待用户继续时不应先处理暂停中的调用"
 
-def test_pause_and_continue_lets_each_session_resume_where_it_stopped(tmp_path: Path) -> None:
-    # 暂停以后继续，各会话从停下的位置接着工作（工单 #557 验收第 8 条）：
-    # 工程的会话连续只回复文字，运行以 no_tool_call 暂停；用户回答「继续」以后，
-    # 工程从停下的位置接着工作——它下一步的请求里已经有暂停以前做过的步骤，
-    # 交付里也有暂停以前写下的文件
-    def text_only(call):
-        return FakeTurn(transcript="我先想想。")
+        _position, decisions = saved_decisions(run.after.store, statuses=("open",))
+        [decision] = [item for item in decisions if item.request.get("kind") == "no_tool_call"]
+        command = Command(str(uuid.uuid4()), "decision.answer", "sha256:continue:1870", "user:local")
+        run.after.orchestrator.answer_decision(decision.decision_id, "continue", None,
+                                               base_version=decision.version, command=command)
+        projection = run.after.run_until_stop(run.run_id)
+        assert projection.status == "done", projection.stop_reason
 
-    adapter = FakeAdapter({
-        "product": [product_spec()],
-        # 先写文件，再连续只回复文字（运行因此暂停），继续以后交付
-        "engineering": [
-            FakeTurn(writes={"src/echo.py": ECHO}),
-            text_only, text_only, text_only, text_only,
-            delivery_turn(files={"src/echo.py": ECHO}, checks=CHECKS),
-        ],
-        "quality": [_explore(), judgement_turn(checks=CHECKS), _release()],
-    })
-    system = LoopSystem.for_testing(tmp_path, adapter)
-    run_id = system.create_run("build an echo CLI")
-    paused = system.run_until_stop(run_id)
-    assert (paused.status, paused.stop_reason) == ("paused", "no_tool_call")
+        events = run.after.store.list_events(run.run_id)
+        continued = next(event for event in events if event.type == EventType.RUN_CONTINUED)
+        [bash_result] = [event for event in events if event.type == EventType.ACTION_VERIFIED
+                         and (event.payload or {}).get("id") == "quality-bash"]
+        assert bash_result.parent_event_id == bash_started.event_id
+        assert bash_result.position > continued.position
+        assert bash_result.payload["id"] == (bash_started.payload or {}).get("id") == "quality-bash"
+        assert bash_result.payload["activation_id"] == (bash_started.payload or {}).get("activation_id")
+        assert bash_result.payload["step_id"] == (bash_started.payload or {}).get("step_id")
+        assert bash_result.payload["resolution"] == "handed_back"
+        [list_started] = [event for event in events if event.type == EventType.TOOL_STARTED
+                          and (event.payload or {}).get("id") == "quality-list"]
+        [list_result] = [event for event in events if event.type == EventType.TOOL_CALLED
+                         and (event.payload or {}).get("id") == "quality-list"]
+        [submit_started] = [event for event in events if event.type == EventType.TOOL_STARTED
+                            and (event.payload or {}).get("id") == "quality-submit"]
+        [submit_result] = [event for event in events if event.type == EventType.TOOL_CALLED
+                           and (event.payload or {}).get("id") == "quality-submit"]
+        assert (continued.position < bash_result.position < list_started.position < list_result.position
+                < submit_started.position < submit_result.position)
 
-    events = _events(system, run_id)
-    # 暂停以前工程写过文件：这一步的结果在这个会话的历史里
-    written = [event for event in events
-               if event.type == EventType.TOOL_CALLED and event.department == "engineering"
-               and (event.payload or {}).get("name") == "write_file"]
-    assert written, "暂停以前工程没有写文件"
-    write_call_id = written[0].payload.get("id")
-
-    # 用户回答「处理以后继续执行」
-    _position, decisions = saved_decisions(system.store, statuses=("open",))
-    assert len(decisions) == 1, [decision.decision_id for decision in decisions]
-    [decision] = decisions
-    assert decision.request["kind"] == "no_tool_call"
-    command = Command(str(uuid.uuid4()), "decision.answer", "sha256:continue:1", "user:local")
-    system.orchestrator.answer_decision(decision.decision_id, "continue", None,
-                                        base_version=decision.version, command=command)
-    projection = system.run_until_stop(run_id)
-    assert projection.status == "done", projection.stop_reason
-
-    events = _events(system, run_id)
-    continued = next(event for event in events if event.type == EventType.RUN_CONTINUED)
-    # 继续以后工程又发了请求：这个请求里有暂停以前那一步的结果（会话从停下的位置接着工作）
-    resumed = [event for event in events
-               if event.type == EventType.MODEL_REQUESTED and event.department == "engineering"
-               and event.position > continued.position]
-    assert resumed, "继续以后工程没有接着工作"
-    request = next(call for call in adapter.invocations
-                   if call.department == "engineering"
-                   and call.activation_id == resumed[0].payload["activation_id"]
-                   and call.step_id == resumed[0].payload["step_id"])
-    outputs = [item for item in request.input_items
-               if isinstance(item, dict) and item.get("type") == "function_call_output"
-               and item.get("call_id") == write_call_id]
-    assert outputs, "继续以后的请求里没有暂停以前那一步的结果"
-    # 交付在继续以后到达，交付的内容是暂停以前写下的文件
-    accepted = [event for event in events if event.type == EventType.DELIVERY_ACCEPTED]
-    assert accepted, "继续以后没有交付"
-    assert accepted[0].position > continued.position
-    released = [event for event in events if event.type == EventType.QA_SUBMITTED]
-    assert released and released[0].payload.get("verdict") == "release"
-
+        history = department_history(run.after, run.run_id, "quality")
+        calls = {record["item"].get("call_id") for record in history
+                 if isinstance(record.get("item"), dict) and record["item"].get("type") == "function_call"}
+        outputs = {record["item"].get("call_id") for record in history
+                   if isinstance(record.get("item"), dict)
+                   and record["item"].get("type") == "function_call_output"}
+        assert {"quality-bash", "quality-list", "quality-submit"} <= calls & outputs
+        released = [event for event in events if event.type == EventType.QA_SUBMITTED]
+        assert released and released[-1].payload.get("verdict") == "release"
+        assert run.after.project(run.run_id).canonical_state() == run.after.replay(run.run_id).canonical_state()
 
 def test_an_ask_branch_receives_the_new_prd_version_and_answers(tmp_path: Path) -> None:
     # 另一个会话修订了 PRD，进行中的询问分支在下一步收到 PRD 新版本的通知并接着回答，
