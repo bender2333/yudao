@@ -12,12 +12,12 @@
 #   {"output": [...]}        一次回答的全部输出条目（自己写调用，例如指定编号的一次读取）
 #   其余字段                  FakeTurn 的字段（checks、transcript、files 等）
 #
-# 终止位置有三条：
-#   started=标记路径     检查与登记命令的真实进程写下 started 以后终止（工具执行到一半）
-#   hold_after=事件种类  该事件提交以后进程停住（读取这类同步执行的工具只能停在这里），
-#                        给出 hold_action 时只在那一个调用编号的事件上停
-#   await_file=（路径，内容） 工作区文件变成这个内容、回执还没有写入的那一刻进程停住（工单 #308）
-# 三条都不给时子进程运行到结束，不终止。
+# 终止条件：
+#   started=标记路径            真实命令进程写下 started 标记
+#   await_file=（路径，内容）    保持旧的 profile 钩子：工作区文件写完、工具回执提交前停住（工单 #308）
+#   await_workspace_file=...     父进程仅等待 run 工作区的文件内容；适用于子进程仍被 release 文件阻塞的场景
+#   hold_after=事件种类          该公开事件提交后写下 hold 标记；同步工具可用它停在事件边界
+# 不给条件时运行到结束；新 await_workspace_file 模式可与 started 和 hold_after 组合。
 # 终止时先停 Yudao 进程本身、等它退出，再收掉它留下的子进程（工单 #338）：子进程是另起进程组启动的，
 # 与 Yudao 进程不同组，同时终止时谁先死不确定，子进程先死会让这次动作的回执被写下来
 #
@@ -36,7 +36,7 @@ import sys
 import time
 import traceback
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -44,13 +44,15 @@ from typing import Any
 from harness.adapters.fake import SHARED_LIST_SCRIPT_PREFIX, FakeAdapter, FakeTurn
 from harness.app.application import Application
 from harness.app.project_queries import RunActions, RunRecovery
+from harness.environment import inspection_root
 from harness.event_store import Command, EventStore
 from harness.models import EventType, ProjectEventType
 from harness.projection import saved_decisions
 from harness.proposals import delivery_turn, judgement_turn, product_spec_turn, review_turn
-from harness.providers.call import ModelResponse
+from harness.providers.call import ModelResponse, ModelStreamEvent
 from harness.runtime import LoopSystem
 from harness.tests.helpers import after_event, quality_turns
+from harness.tests.signals import Signals, SignallingAdapter
 from harness.tests.wait_limits import WAIT_FOR_HOST_WORK_SEC
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -65,7 +67,7 @@ _FACTORY_SKIP_FIELDS = frozenset({"kind", "basis_product_spec_hash", "basis_deli
                                   "check_names", "known_risks", "checks", "criteria", "criteria_count"})
 
 
-def build_script(items: Sequence[dict[str, Any]] | Mapping[str, Sequence[dict[str, Any]]]) -> Any:
+def build_script(items: Sequence[Any] | Mapping[str, Sequence[Any]]) -> Any:
     # 把 JSON 脚本项变成 FakeAdapter 的脚本项：
     #   {"proposal": {...}}   提交一种提案（product_spec、delivery_spec 等）
     #   {"output": [...]}     一次回答的全部输出条目（自己写调用，例如指定编号的一次读取）
@@ -80,6 +82,29 @@ def build_script(items: Sequence[dict[str, Any]] | Mapping[str, Sequence[dict[st
         return {key: build_script(value) for key, value in items.items()}
     script: list[Any] = []
     for item in items:
+        if callable(item):
+            script.append(item)
+            continue
+        if "wait_for_file" in item:
+            marker = Path(str(item["wait_for_file"]))
+            transcript = str(item.get("transcript", ""))
+
+            def wait_for_marker(
+                _call: Any, marker: Path = marker, transcript: str = transcript
+            ) -> Generator[ModelStreamEvent, None, FakeTurn]:
+                deadline = time.monotonic() + WAIT_FOR_HOST_WORK_SEC
+                poll = 0
+                while not marker.exists():
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(f"等不到测试模型脚本的文件信号：{marker}")
+                    poll += 1
+                    # FakeAdapter yields to the event loop after each stream event; the file
+                    # is the only release condition, while polling gives the real tool process a turn.
+                    yield ModelStreamEvent(kind="stream_event", id=f"wait-file-{poll}")
+                return FakeTurn(transcript=transcript)
+
+            script.append(wait_for_marker)
+            continue
         if "output" in item:
             script.append(ModelResponse(output=[dict(entry) for entry in item["output"]]))
             continue
@@ -116,6 +141,40 @@ def build_script(items: Sequence[dict[str, Any]] | Mapping[str, Sequence[dict[st
         else:
             script.append(proposal)
     return script
+
+
+def _script_adapter(items: Any) -> tuple[FakeAdapter, Callable[[LoopSystem], None] | None]:
+    # 集成恢复场景可在子进程内用已提交的公开事件放行另一个部门的模型脚本；
+    # 配置形状为 {"__event_signals__": {"departments": ..., "waits": [...], "events": [...]}}。
+    # 事件只按公开类型、部门与工具名识别，不替换执行实现。
+    if not isinstance(items, Mapping) or "__event_signals__" not in items:
+        return FakeAdapter(build_script(items)), None
+
+    config = items["__event_signals__"]
+    waits = {(str(item["department"]), int(item["call"])): str(item["signal"])
+             for item in config["waits"]}
+    descriptions = {str(item["signal"]): str(item.get("description") or item["signal"])
+                    for item in config["events"]}
+    signals = Signals(descriptions)
+    adapter = SignallingAdapter(build_script(config["departments"]), waits=waits, signals=signals,
+                                stream_gap_sec=float(config.get("stream_gap_sec", 0)))
+
+    def committed(event: Any) -> None:
+        payload = event.payload or {}
+        for condition in config["events"]:
+            if event.type != condition["type"]:
+                continue
+            if condition.get("department") and event.department != condition["department"]:
+                continue
+            if condition.get("name") and payload.get("name") != condition["name"]:
+                continue
+            signals.fire(str(condition["signal"]))
+
+    def watch(system: LoopSystem) -> None:
+        adapter.watch(system, committed)
+
+    return adapter, watch
+
 
 def _with_fields(turn: Any, rest: dict[str, Any]) -> FakeTurn:
     # product_spec_turn 返回的是提案 dict，另外两个工厂返回 FakeTurn：统一成 FakeTurn。
@@ -195,11 +254,19 @@ def _hold_before_receipt(data_dir: Path, directory: Path, path: str, content: st
 
 
 def _workspace_of(data_dir: Path, frame: Any, path: str) -> Path | None:
-    # 回执写入点上的 request 带着 run 编号，工作区就在这个数据目录下的 workspaces/<run 编号>
-    run_id = getattr(frame.f_locals.get("request"), "run_id", None)
+    # 回执写入点的 request 带有 run 与会话编号；按这次动作的实际工作区查文件。
+    request = frame.f_locals.get("request")
+    run_id = getattr(request, "run_id", None)
     if run_id is None:
         return None
-    candidate = data_dir / "workspaces" / str(run_id) / path
+    run_root = data_dir / "workspaces" / str(run_id)
+    candidate = run_root / path
+    if candidate.exists():
+        return candidate
+    session_id = getattr(request, "session_id", None)
+    if session_id is None:
+        return None
+    candidate = inspection_root(run_root, str(session_id)) / path
     return candidate if candidate.exists() else None
 
 
@@ -252,13 +319,18 @@ def main() -> None:
                         help="工作区所在目录（data_dir/workspaces），await-file 的根目录")
     parser.add_argument("--await-content", type=str, default=None,
                         help="await-file 变成的内容")
+    parser.add_argument("--publish-run-workspace", action="store_true",
+                        help="把测试专用 run 工作区路径传给真实进程工具")
     args = parser.parse_args()
 
     items = json.loads(args.script.read_text(encoding="utf-8"))
+    adapter, watch = _script_adapter(items)
     # 挂起钩子要在系统开始运行以前注册。恢复发生在打开数据目录的时候，因此挂起时先不自动恢复，
     # 注册完钩子再恢复：这样恢复处置的那一步也能在指定事件上停住（恢复不再自动重新执行动作，工单 #581）
-    system = LoopSystem.for_testing(args.data_dir, FakeAdapter(build_script(items)),
+    system = LoopSystem.for_testing(args.data_dir, adapter,
                                     resume_on_startup=args.hold_after is None)
+    if watch is not None:
+        watch(system)
     if args.hold_after is not None:
         _hold_after(system, args.hold_after, args.hold_dir, action_id=args.hold_action,
                     session_prefix=args.hold_session)
@@ -279,6 +351,8 @@ def main() -> None:
     else:
         options = {} if args.run_time_limit is None else {"run_time_limit_sec": args.run_time_limit}
         run_id = system.create_run(args.task, **options)
+    if args.publish_run_workspace:
+        os.environ["YUDAO_TEST_RUN_WORKSPACE"] = str(args.data_dir / "workspaces" / run_id)
     if args.await_file is not None:
         # 工单 #308、#338：在回执写入的那一刻自己停住，等父进程来终止
         _hold_before_receipt(args.data_dir, args.await_dir, args.await_file, args.await_content,
@@ -314,6 +388,7 @@ def _spawn(data_dir: Path, script: Path, task: str, log: Path, *,
            onboard: Path | None = None, settle: bool = False,
            answer_revise: str | None = None,
            await_file: tuple[str, str] | None = None, await_dir: Path | None = None,
+           publish_run_workspace: bool = False,
            resume_only: bool = False, run_time_limit_sec: int | None = None) -> subprocess.Popen:
     environment = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
     spawn = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
@@ -341,6 +416,8 @@ def _spawn(data_dir: Path, script: Path, task: str, log: Path, *,
     if await_file is not None:
         argv.extend(["--await-file", await_file[0], "--await-dir", str(await_dir),
                      "--await-content", await_file[1]])
+    if publish_run_workspace:
+        argv.append("--publish-run-workspace")
     with log.open("wb") as output:
         return subprocess.Popen(argv, cwd=REPO_ROOT, env=environment, stdout=output,
                                 stderr=subprocess.STDOUT, **spawn)
@@ -399,6 +476,31 @@ def _assert_no_shared_list_script(log: Path) -> None:
         return
     line = next(line for line in text.splitlines() if SHARED_LIST_SCRIPT_PREFIX in line)
     raise AssertionError(f"子进程里的假模型脚本被工程与质检同时取用：{line}")
+
+
+def _wait_for_workspace_file(marker: Path, content: str, process: subprocess.Popen, log: Path) -> None:
+    # 新的外部条件停点：bash 被文件信号保持运行时，父进程直接检查唯一的 run 工作区路径。
+    deadline = time.monotonic() + STARTUP_TIMEOUT_SEC
+    while time.monotonic() < deadline:
+        try:
+            if marker.is_file() and marker.read_text(encoding="utf-8") == content:
+                return
+        except OSError:
+            pass
+        if process.poll() is not None:
+            raise AssertionError(
+                f"the run ended before the workspace file condition: {_log_text(log)}")
+        time.sleep(0.05)
+    raise TimeoutError(f"workspace file condition was not reached: {marker}={content!r}; {_log_text(log)}")
+
+
+def _run_id_for_workspace_wait(data_dir: Path) -> str:
+    # started 文件由已进入 run 的真实 bash 写出；此时可从事件事实取唯一 run 身份。
+    store = _open_after_kill(data_dir / "events.sqlite")
+    try:
+        return _first_run_id(store)
+    finally:
+        store.close()
 
 
 def _wait_for_marker(marker: Path, process: subprocess.Popen, log: Path) -> None:
@@ -558,6 +660,7 @@ def interrupted(data_dir: Path, script: Sequence[dict[str, Any]] | Mapping[str, 
                 hold_action: str | None = None,
                 hold_session: str | None = None,
                 await_file: tuple[str, str] | None = None,
+                await_workspace_file: tuple[str, str] | None = None,
                 onboard: Path | None = None,
                 settle: bool = False,
                 answer_revise: str | None = None,
@@ -572,7 +675,7 @@ def interrupted(data_dir: Path, script: Sequence[dict[str, Any]] | Mapping[str, 
     # settle 让子进程在 run 结束以后结算，answer_revise 让它在结算以后回答「提出修改」；
     # revision 为真时 run_id 取修改轮的 run（onboarding_revision_started 里的编号），
     # 否则取建档事项的 run（work_item_created 里的编号）
-    # await_file 是（路径，内容）：工作区文件变成这个内容、回执还没有写入的那一刻子进程停住
+    # await_file 是（路径，内容）：运行或检查工作区文件变成这个内容、回执还没有写入的那一刻子进程停住
     # （工单 #308 的自动核实路径，工单 #338 起在回执写入点上拦住，不再靠外部进程抢这一刻）；
     # 父进程见到标记以后终止它
     data_dir = Path(data_dir)
@@ -591,15 +694,35 @@ def interrupted(data_dir: Path, script: Sequence[dict[str, Any]] | Mapping[str, 
         files_file = work / "workspace-files.json"
         files_file.write_text(json.dumps(workspace_files, ensure_ascii=False), encoding="utf-8")
 
+    if await_file is not None and await_workspace_file is not None:
+        raise ValueError("await_file and await_workspace_file are separate, mutually exclusive stop contracts")
+    relative_workspace_file = None
+    if await_workspace_file is not None:
+        if started is None:
+            raise ValueError("await_workspace_file requires a started marker to identify the run")
+        relative_workspace_file = Path(await_workspace_file[0])
+        if (relative_workspace_file.is_absolute() or ".." in relative_workspace_file.parts
+                or not relative_workspace_file.parts):
+            raise ValueError("await_workspace_file path must stay inside the run workspace")
     await_dir = None if await_file is None else data_dir / "workspaces"
     process = _spawn(data_dir, script_file, task, log, hold_after=hold_after,
                      hold_dir=hold_dir, hold_action=hold_action, hold_session=hold_session,
                      workspace_files=files_file,
                      onboard=onboard, settle=settle, answer_revise=answer_revise,
                      await_file=None if await_file is None else (await_file[0], await_file[1]),
-                     await_dir=await_dir, run_time_limit_sec=run_time_limit_sec)
+                     await_dir=await_dir,
+                     publish_run_workspace=await_workspace_file is not None,
+                     run_time_limit_sec=run_time_limit_sec)
     try:
-        if await_file is not None:
+        if await_workspace_file is not None:
+            _wait_for_marker(Path(started), process, log)
+            run_id = _run_id_for_workspace_wait(data_dir)
+            marker = data_dir / "workspaces" / run_id / relative_workspace_file
+            _wait_for_workspace_file(marker, await_workspace_file[1], process, log)
+            if hold_after is not None:
+                _wait_for_marker(hold_dir / "hold", process, log)
+        elif await_file is not None:
+            # 保持旧语义：profile 标记是该调用唯一的中断点。
             _wait_for_marker(await_dir / "await-file", process, log)
         elif started is not None:
             _wait_for_marker(Path(started), process, log)
