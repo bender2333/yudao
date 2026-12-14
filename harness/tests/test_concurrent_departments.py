@@ -143,7 +143,7 @@ def test_pause_and_continue_lets_each_session_resume_where_it_stopped(tmp_path: 
         "quality": [_explore(), judgement_turn(checks=CHECKS), _release()],
     })
     system = LoopSystem.for_testing(tmp_path, adapter)
-    run_id = system.create_run("build an echo CLI")
+    run_id = system.create_run("build an echo CLI", context_window=1_000_000)
     paused = system.run_until_stop(run_id)
     assert (paused.status, paused.stop_reason) == ("paused", "no_tool_call")
 
@@ -167,6 +167,7 @@ def test_pause_and_continue_lets_each_session_resume_where_it_stopped(tmp_path: 
     assert projection.status == "done", projection.stop_reason
 
     events = _events(system, run_id)
+    assert all(call.purpose != "compaction" for call in adapter.invocations)
     continued = next(event for event in events if event.type == EventType.RUN_CONTINUED)
     # 继续以后工程又发了请求：这个请求里有暂停以前那一步的结果（会话从停下的位置接着工作）
     resumed = [event for event in events
